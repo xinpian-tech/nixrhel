@@ -1,0 +1,15 @@
+--- a/tools/wml/wmluiltok.l
++++ b/tools/wml/wmluiltok.l
+@@ -185,3 +185,12 @@ int yywrap ()
+     }
+     return (1);
+ }
++
++
++int
++main ()
++{
++    while (yylex () != 0)
++        ;
++    return (0);
++}

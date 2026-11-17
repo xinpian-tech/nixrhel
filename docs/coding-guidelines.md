@@ -1,0 +1,24 @@
+# Coding guidelines
+
+- Define packages and runtime environments in `overlay.nix`. The default flake
+  package selects the overlay's `nixrhel`; do not define it twice.
+- Keep the repository independent of application vendors and products. Consumers
+  own application installation, patches, checks, paths, and deployment settings.
+- Keep generic RHEL package definitions and ABI fixes in `pkgs/rhel8/`. Explain
+  compatibility fixes in terms of the library or command behavior they correct.
+- Use one compatibility launcher for interactive commands and Nix builds. Inherit
+  surrounding files and process context; add only the filesystem overrides needed
+  by the selected runtime or explicit consumer configuration.
+- Keep Xvfb opt-in. Use Nixpkgs' deterministic `uname` with a complete RHEL 8.10
+  identity at both standard command paths. Allow consumers to customize its kernel
+  release/version or disable the entire replacement with `kernelRelease = null`.
+  Report actual memory and swap.
+- Keep the README short; put API and maintenance details in `docs/`.
+- The runtime owns its build pins. Updating a consumer's Nixpkgs must not silently
+  change the runtime ABI or compiler patching tools.
+- Preserve source hashes, RPM metadata, 32-bit compatibility, reference checks,
+  and records of applied or omitted upstream distribution patches.
+- Format Nix files with `nixfmt`. Run `nix flake check` for launcher behavior,
+  compilation inside the runtime, and 32-bit execution. The launcher check uses
+  a small fixture; the runtime check builds the complete environment. Evaluation
+  alone does not validate the compiler or libraries.
