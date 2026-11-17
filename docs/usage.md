@@ -29,8 +29,9 @@ Nixpkgs CA bundle. Runtime configuration supplies fallbacks for missing files.
 Overrides are assembled in a temporary filesystem without creating mount targets
 on the host. Writes through exposed host paths keep their normal effects.
 
-By default, `/bin/uname` and `/usr/bin/uname` use Nixpkgs' `deterministic-uname`,
-configured with a fixed RHEL 8.10 identity. Every query, including `-a`, `-v`,
+By default, `/bin/uname` and `/usr/bin/uname` use a small statically linked C
+program that prints a configured RHEL 8.10 identity. It needs no shell or external
+utilities and is unaffected by `LD_LIBRARY_PATH`. Every query, including `-a`, `-v`,
 long options, and combined flags, uses that identity without querying the host.
 `uname -a` reports:
 

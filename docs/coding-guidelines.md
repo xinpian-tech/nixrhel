@@ -9,8 +9,9 @@
 - Use one compatibility launcher for interactive commands and Nix builds. Inherit
   surrounding files and process context; add only the filesystem overrides needed
   by the selected runtime or explicit consumer configuration.
-- Keep Xvfb opt-in. Use Nixpkgs' deterministic `uname` with a complete RHEL 8.10
-  identity at both standard command paths. Allow consumers to customize its kernel
+- Keep Xvfb opt-in. Use a statically linked C `uname` that prints the configured
+  RHEL 8.10 identity without probing the host. Install it at both standard command
+  paths. Allow consumers to customize its kernel
   release/version or disable the entire replacement with `kernelRelease = null`.
   Report actual memory and swap.
 - Keep the README short; put API and maintenance details in `docs/`.

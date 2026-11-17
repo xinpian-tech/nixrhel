@@ -69,26 +69,9 @@ let
     ++ certificatePaths
     ++ unamePaths
     ++ map (mount: mount.target) mounts;
-  uname =
-    (pkgs.deterministic-uname.override {
-      # Nixpkgs substitutes this directly into a shell assignment.
-      modDirVersion = lib.escapeShellArg kernelRelease;
-    }).overrideAttrs
-      (old: {
-        postBuild = (old.postBuild or "") + ''
-          # Nixpkgs exposes the release and machine, but hardcodes these fields.
-          # Make -a select the individual fields so it includes processor/platform
-          # and does not duplicate fields when combined with other options.
-          substituteInPlace "$out/bin/uname" \
-            --replace-fail 'NODENAME_VAL=nixpkgs' 'NODENAME_VAL=nixrhel' \
-            --replace-fail 'KERNEL_VERSION_VAL="#1-NixOS Tue Jan 1 00:00:00 UTC 1980"' \
-              ${lib.escapeShellArg ("KERNEL_VERSION_VAL=" + lib.escapeShellArg kernelVersion)} \
-            --replace-fail 'PROCESSOR_VAL=unknown' 'PROCESSOR_VAL=x86_64' \
-            --replace-fail 'HARDWARE_PLATFORM_VAL=unknown' 'HARDWARE_PLATFORM_VAL=x86_64' \
-            --replace-fail 'all=1' \
-              'kernel_name=1 nodename=1 kernel_release=1 kernel_version=1 machine=1 processor=1 hardware_platform=1 operating_system=1'
-        '';
-      });
+  uname = pkgs.callPackage ./uname.nix {
+    inherit kernelRelease kernelVersion;
+  };
   pathPrefix = lib.concatStringsSep ":" (
     map toString extraPaths
     ++ [
