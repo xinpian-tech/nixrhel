@@ -27,16 +27,20 @@ in
 # build tools without altering the old source.
 headers.overrideAttrs (previousAttrs: {
   nativeBuildInputs = (previousAttrs.nativeBuildInputs or [ ]) ++ [
-    pkgs.bison
-    pkgs.flex
+    pkgs.buildPackages.bison
+    pkgs.buildPackages.flex
   ];
+  enableParallelBuilding = true;
   # `make headers` is the current-kernel fast path used by nixpkgs 2026,
   # but it did not exist in 4.18.  Use that release's public install target
   # and retain the same header-only output layout as current nixpkgs.
   buildPhase = ''
     runHook preBuild
-    make mrproper $makeFlags
-    make headers_install INSTALL_HDR_PATH="$PWD/exported" $makeFlags
+    local flagsArray=()
+    concatTo flagsArray makeFlags
+    make -j"$NIX_BUILD_CORES" mrproper "''${flagsArray[@]}"
+    make -j"$NIX_BUILD_CORES" headers_install \
+      INSTALL_HDR_PATH="$PWD/exported" "''${flagsArray[@]}"
     runHook postBuild
   '';
   installPhase = ''

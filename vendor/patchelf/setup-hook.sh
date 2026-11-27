@@ -12,7 +12,7 @@ patchELF() {
 
     local i
     while IFS= read -r -d $'\0' i; do
-        if [[ "$i" =~ .build-id ]]; then continue; fi
+        if [[ "$i" == */.build-id/* ]]; then continue; fi
         if ! isELF "$i"; then continue; fi
         echo "shrinking $i"
         patchelf --shrink-rpath "$i" || true
