@@ -9,12 +9,26 @@ let
     done
     ln -s ${pkgs.bash}/bin/bash "$out/usr/bin/bash"
     ln -s bash "$out/usr/bin/sh"
-    for command in cat env mkdir readlink uname; do
+    for command in cat env mkdir readlink; do
       ln -s ${pkgs.coreutils}/bin/$command "$out/usr/bin/$command"
     done
+    # Like the RHEL rootfs, uname is a regular file and /bin links to usr/bin.
+    install -m755 ${pkgs.coreutils}/bin/uname "$out/usr/bin/uname"
     ln -s ${pkgs.procps}/bin/free "$out/usr/bin/free"
     printf '%s\n' 'ID=nixrhel-test' > "$out/etc/os-release"
     printf '%s\n' 'passwd: files' 'group: files' 'hosts: files dns' > "$out/etc/nsswitch.conf"
+  '';
+  # A custom rootfs with a separate /bin and symlinked uname commands.
+  splitFixture = pkgs.runCommand "nixrhel-launcher-split-fixture" { } ''
+    mkdir -p "$out/usr/bin" "$out/bin" "$out/usr/lib" "$out/usr/lib64" "$out/etc"
+    for directory in sbin lib lib64; do
+      ln -s "usr/$directory" "$out/$directory"
+    done
+    ln -s ${pkgs.bash}/bin/bash "$out/bin/bash"
+    for command in cat readlink uname; do
+      ln -s ${pkgs.coreutils}/bin/$command "$out/usr/bin/$command"
+    done
+    ln -s ${pkgs.coreutils}/bin/uname "$out/bin/uname"
   '';
   plain = pkgs.rhel8.mkEnv {
     name = "plain";
@@ -41,7 +55,18 @@ let
         target = "/opt/nixrhel-fixture/input";
         readOnly = true;
       }
+      {
+        # A path literal must reach the store with its string context.
+        source = ./launcher.nix;
+        target = "/usr/local/share/nixrhel/launcher.nix";
+        readOnly = true;
+      }
     ];
+  };
+  split = pkgs.rhel8.mkEnv {
+    name = "split";
+    runtimeRootfs = splitFixture;
+    kernelRelease = "4.18.0-split";
   };
   display = pkgs.rhel8.mkEnv {
     name = "display";
@@ -87,6 +112,8 @@ pkgs.runCommand "nixrhel-launcher-check" { } ''
     release=4.18.0-553.164.1.el8_10.x86_64
     version="#1 SMP Thu Sep 17 15:32:12 UTC 2026"
     expected_all="Linux nixrhel $release $version x86_64 x86_64 x86_64 GNU/Linux"
+    test -L /bin
+    test "$(readlink /bin)" = usr/bin
     test "$(command -v uname)" = /usr/bin/uname
     for command in uname /usr/bin/uname /bin/uname; do
       test "$("$command")" = Linux
@@ -144,14 +171,27 @@ pkgs.runCommand "nixrhel-launcher-check" { } ''
     test "$(uname -v)" = "#1 custom test kernel"
     test "$(uname -a)" = "Linux nixrhel 4.18.0-test #1 custom test kernel x86_64 x86_64 x86_64 GNU/Linux"
     test "$(uname -m)" = x86_64
+    test "$(/bin/uname -r)" = 4.18.0-test
+    test -L /bin
     test "$(command -v free)" = /usr/bin/free
     test -n "$CONFIGURED_VALUE"
+    grep -q nixrhel-launcher-check /usr/local/share/nixrhel/launcher.nix
     test "$(cat /opt/nixrhel-fixture/input)" = "read-only input"
     printf "written through mount\n" > /opt/nixrhel-fixture/new/output/result
     if (printf changed > /opt/nixrhel-fixture/input) 2>/dev/null; then exit 1; fi
   '
   test "$(cat "$TEST_OUTPUT/result")" = 'written through mount'
   test ! -e /opt/nixrhel-fixture
+
+  ${split}/bin/split /bin/bash -eu -c '
+    test ! -L /bin
+    for command in uname /usr/bin/uname /bin/uname; do
+      test "$("$command" -r)" = 4.18.0-split
+    done
+    test "$(${pkgs.coreutils}/bin/uname -r)" = "$EXPECTED_KERNEL"
+    test -L /usr/bin/cat
+    test "$(printf "split\n" | cat)" = split
+  '
 
   ${display}/bin/display /bin/bash -eu -c '
     test -n "$DISPLAY"

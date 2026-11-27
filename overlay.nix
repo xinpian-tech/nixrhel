@@ -2,15 +2,21 @@
 
 final: _prev:
 let
-  system = final.stdenv.hostPlatform.system;
-  # Runtime build inputs belong to this flake, independently of each consumer.
-  runtimePkgs = import nixpkgs { inherit system; };
+  # The runtime is built on the build machine, also for cross package sets.
+  inherit (final.stdenv.buildPlatform) system;
+  # Runtime build inputs come from this flake's locked Nixpkgs, independently
+  # of each consumer, without evaluating Nixpkgs again per overlay use.
+  runtimePkgs = nixpkgs.legacyPackages.${system};
   buildPatchelf = runtimePkgs.callPackage ./vendor/patchelf { };
+  rhel8Fn = import ./pkgs/rhel8;
 in
 {
-  rhel8 = import ./pkgs/rhel8 {
-    pkgs = runtimePkgs;
-    inherit buildPatchelf;
-  };
+  rhel8 = rhel8Fn (
+    {
+      pkgs = runtimePkgs;
+      inherit buildPatchelf;
+    }
+    // final.lib.optionalAttrs (builtins.functionArgs rhel8Fn ? hostPkgs) { hostPkgs = final; }
+  );
   nixrhel = final.callPackage ./pkgs/nixrhel { };
 }

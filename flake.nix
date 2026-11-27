@@ -22,9 +22,16 @@
         }
       );
 
-      packages = forAllSystems (system: {
-        default = self.legacyPackages.${system}.nixrhel;
-      });
+      packages = forAllSystems (
+        system:
+        let
+          inherit (self.legacyPackages.${system}) nixrhel;
+        in
+        {
+          inherit nixrhel;
+          default = nixrhel;
+        }
+      );
 
       checks = forAllSystems (system: {
         launcher = import ./tests/launcher.nix {
