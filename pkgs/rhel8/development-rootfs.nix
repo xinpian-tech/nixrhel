@@ -9,9 +9,8 @@ pkgs.runCommand "rhel8-development-rootfs"
   {
     allowedReferences = [ ];
     nativeBuildInputs = [
-      pkgs.nukeReferences
+      pkgs.binutils
       pkgs.perl
-      pkgs.xz
     ];
   }
   ''
@@ -20,44 +19,54 @@ pkgs.runCommand "rhel8-development-rootfs"
     chmod -R u+w "$out"
 
     # Add compiler tools, headers, and linker inputs to the runtime filesystem.
-    mkdir -p "$out/usr/include" "$out/usr/lib64/gcc"
     for include_root in \
       ${rhel8Toolchain.glibc.dev}/include \
       ${rhel8Toolchain.linuxHeaders}/include \
       ${richRuntime.rhelBuildTools}/usr/include; do
       if test -d "$include_root"; then
-        cp -aL "$include_root/." "$out/usr/include/"
+        mkdir -p "$out/usr/include"
+        cp -aL --remove-destination "$include_root/." "$out/usr/include/"
         chmod -R u+w "$out/usr/include"
       fi
     done
-    cp -aL ${richRuntime.rhelBuildTools}/usr/bin/. "$out/usr/bin/"
-    cp -aL ${richRuntime.rhelBuildTools}/usr/lib64/. "$out/usr/lib64/"
-    cp -aL ${richRuntime.rhelBuildTools}/usr/libexec/. "$out/usr/libexec/"
-    chmod u+w "$out/usr/bin" "$out/usr/lib64" "$out/usr/libexec"
+    for directory in bin lib64 libexec; do
+      cp -a --remove-destination ${richRuntime.rhelBuildTools}/usr/$directory/. "$out/usr/$directory/"
+      chmod -R u+w "$out/usr/$directory"
+    done
     ln -s libstdc++.so.6 "$out/usr/lib64/libstdc++.so"
 
-    development_root=${richRuntime.glibcDevelopmentFiles}/usr/share/rhel8-glibc-devel
-    for start_file in crt1.o crti.o crtn.o Scrt1.o; do
-      install -m444 "$development_root/$start_file" "$out/usr/lib64/$start_file"
+    # glibc's start files and static helper archives come straight from the
+    # RHEL toolchain build.  Their DWARF records build paths, so drop it.
+    for linker_input in \
+      crt1.o crti.o crtn.o Scrt1.o libc_nonshared.a libmvec_nonshared.a; do
+      install -m644 ${rhel8Toolchain.glibc.out}/lib/$linker_input \
+        "$out/usr/lib64/$linker_input"
+      strip --strip-debug "$out/usr/lib64/$linker_input"
     done
-    for linker_file in libc.so libm.so; do
-      install -m444 "$development_root/$linker_file" "$out/usr/lib64/$linker_file"
-    done
-    for archive in libc_nonshared.a libmvec_nonshared.a; do
-      xz --decompress --stdout "$development_root/$archive.xz" \
-        > "$out/usr/lib64/$archive"
-      chmod 0444 "$out/usr/lib64/$archive"
-    done
+    cat > "$out/usr/lib64/libc.so" <<'LDSCRIPT'
+    /* GNU ld script */
+    OUTPUT_FORMAT(elf64-x86-64)
+    GROUP ( /usr/lib64/libc.so.6 /usr/lib64/libc_nonshared.a AS_NEEDED ( /usr/lib64/ld-linux-x86-64.so.2 ) )
+    LDSCRIPT
+    cat > "$out/usr/lib64/libm.so" <<'LDSCRIPT'
+    /* GNU ld script */
+    OUTPUT_FORMAT(elf64-x86-64)
+    GROUP ( /usr/lib64/libm.so.6 AS_NEEDED ( /usr/lib64/libmvec_nonshared.a /usr/lib64/libmvec.so.1 ) )
+    LDSCRIPT
 
-    while IFS= read -r -d $'\0' file; do
-      chmod u+w "$file"
-      nuke-refs "$file"
-      perl -0pi -e 's{/nix/store/}{/usr/lib64/}g' "$file"
-      if grep -a -F -q /nix/store/ "$file"; then
-        echo "workload development file retains a Nix path: ''${file#$out}" >&2
-        exit 1
-      fi
-    done < <(find "$out/usr/include" "$out/usr/lib64" -type f -print0)
+    # Map any build prefix still recorded in the added headers or linker
+    # inputs to the FHS directory that now holds the same files, then require
+    # that no build path remains anywhere in the filesystem.
+    { grep -r -a -F -l -Z /nix/store/ "$out/usr" || true; } \
+      | xargs -0 -r perl -0777 -pi ${runtime.fhsPathRewrite}
+    if grep -r -a -F -l /nix/store/ "$out" >"$TMPDIR/store-path-audit"; then
+      echo "development rootfs retains build paths:" >&2
+      head -n 20 "$TMPDIR/store-path-audit" >&2
+      exit 1
+    fi
+
+    # Refresh the loader cache for the libraries the compiler tools added.
+    ${rhel8Toolchain.glibc.bin}/bin/ldconfig -r "$out"
 
     find "$out" -type d -exec chmod 0555 {} +
     find "$out" -type f -exec chmod a-w {} +

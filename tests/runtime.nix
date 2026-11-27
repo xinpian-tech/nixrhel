@@ -13,31 +13,46 @@ let
       if (!library) return 2;
       auto version = reinterpret_cast<const char *(*)()>(dlsym(library, "zlibVersion"));
       if (!version || std::string(version()) != "1.2.11") return 3;
+      dlclose(library);
       try { throw std::runtime_error("exception ABI"); }
       catch (const std::exception &error) {
         if (std::string(error.what()) != "exception ABI") return 4;
       }
-      dlclose(library);
+      void *nsl = dlopen("libnsl.so.2", RTLD_NOW);
+      if (!nsl) return 5;
+      dlclose(nsl);
+    #if defined(__x86_64__)
+      void *zstd = dlopen("libzstd.so.1", RTLD_NOW);
+      if (!zstd) return 6;
+      auto zstdVersion = reinterpret_cast<unsigned (*)()>(dlsym(zstd, "ZSTD_versionNumber"));
+      if (!zstdVersion || zstdVersion() != 10404) return 7;
+      dlclose(zstd);
+    #endif
       std::cout << sizeof(void *) * 8 << "-bit runtime passed\n";
     }
   '';
   probe32 = pkgs.rhel8.i686.stdenv.mkDerivation {
-    name = "nixrhel-probe32";
+    pname = "nixrhel-probe32";
+    version = "1.0";
     dontUnpack = true;
     dontFixup = true;
+    strictDeps = true;
     hardeningDisable = [
       "strictflexarrays1"
       "zerocallusedregs"
     ];
     nativeBuildInputs = [ pkgs.rhel8.buildPatchelf ];
     buildPhase = ''
+      runHook preBuild
       cp ${source} probe.cc
       "$CXX" -O2 -g0 probe.cc -ldl -o probe
       patchelf --set-interpreter /lib/ld-linux.so.2 --remove-rpath probe
+      runHook postBuild
     '';
     installPhase = ''
-      mkdir -p "$out/bin"
-      install -m755 probe "$out/bin/probe32"
+      runHook preInstall
+      install -Dm755 probe "$out/bin/probe32"
+      runHook postInstall
     '';
   };
 in

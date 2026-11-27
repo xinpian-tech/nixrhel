@@ -19,7 +19,15 @@
   change the runtime ABI or compiler patching tools.
 - Preserve source hashes, RPM metadata, 32-bit compatibility, reference checks,
   and records of applied or omitted upstream distribution patches.
-- Format Nix files with `nixfmt`. Run `nix flake check` for launcher behavior,
+- Build target packages from pinned Rocky 8.8 source RPMs with SRI hashes. Use
+  the shared `mkAutotoolsRuntime` for Autotools packages: it stages `/usr`, finds
+  staged inputs, builds in parallel, and records `appliedDownstreamPatches`.
+  Repository-local fixes go in `localPatches`. Custom builds also set
+  `enableParallelBuilding` and pass `-j"$NIX_BUILD_CORES"` to explicit `make` calls.
+- Normalize build paths with the shared `fhsPathRewrite` and keep the
+  `/nix/store/` audits reachable. Do not hide store paths by rewriting their
+  hashes.
+- Format Nix files with `nixfmt` and keep `statix` and `deadnix` clean. Run `nix flake check` for launcher behavior,
   compilation inside the runtime, and 32-bit execution. The launcher check uses
   a small fixture; the runtime check builds the complete environment. Evaluation
   alone does not validate the compiler or libraries.

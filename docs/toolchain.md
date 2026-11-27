@@ -27,6 +27,27 @@ nix build .
 ./result/bin/nixrhel /usr/bin/gcc --version
 ```
 
-The imported rootfs also retains the `tzselect` compatibility fix for Nixpkgs
-versions that already rewrite its zoneinfo path. The Motif lexer entry-point
-patch remains next to its RHEL package definition.
+## Packaging the compiler for the rootfs
+
+`extra.rhelBuildTools` copies the RHEL GCC, binutils, and make into a `/usr`
+overlay. Dynamic executables are already stripped before `patchelf` 0.15.2
+rewrites their segments, so only relocatable `.o`/`.a` inputs have debug
+sections removed with `strip --strip-debug`; `buildPatchelf` then sets each
+executable's interpreter to `/lib64/ld-linux-x86-64.so.2` and removes its
+RUNPATH. Shortening the interpreter never grows an ELF segment. The configured
+prefixes still compiled into GCC and
+binutils (search directories, plugin headers, linker scripts) are rewritten by
+`base.fhsPathRewrite`. This replaces each `/nix/store/<hash>-<name>[/<suffix>]`
+prefix with the FHS directory that holds the same files. In binary files the
+replacement is padded with `/` to keep its length. The build fails if any
+`/nix/store/` string remains.
+
+`rootfs` adds glibc's start files, `libc_nonshared.a`, and `libmvec_nonshared.a`
+directly from `toolchain.glibc`, strips their debug sections, and writes the
+`libc.so` and `libm.so` linker scripts with FHS paths. It uses the same rewrite
+and audit.
+
+The rootfs retains the `tzselect` compatibility fix for Nixpkgs versions that
+already rewrite its zoneinfo path. The repository-local Motif lexer entry-point
+patch (`motif-flex-main.patch`) is applied through `localPatches`, so it is not
+recorded as a downstream RHEL patch.

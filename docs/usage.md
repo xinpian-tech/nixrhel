@@ -135,14 +135,24 @@ a build inside this environment does not automatically make its output portable.
 | `mkRuntime` | Assemble a base runtime with optional `extraRuntimePackages` and `extraRpmDatabaseEntries` |
 | `mkEnv` | Create a launcher using the arguments above |
 
+Both ABIs provide glibc 2.28, `libstdc++.so.6` with `GLIBCXX_3.4.26` (GCC Toolset 9),
+`libnsl.so.1` from glibc, and `libnsl.so.2` from libnsl2. The 64-bit runtime also
+provides `libzstd.so.1` from the RHEL zstd source package.
+
 Runtime definitions expose `rpmDatabaseEntries` and a TSV `rpmDatabase` describing
 the packages. They do not install an emulated `rpm` command or a package manager.
+`base.mkRpmEntry { name; source; }` derives an entry's version and release from the
+package's `rhelBuild`; pass `epoch`, `arch`, or an explicit `rhelBuild` when needed.
 
 Additional runtime packages must target the selected runtime ABI. Use
-`pkgs.rhel8.toolchain.stdenv` to build them and stage conventional `/usr` paths
+`pkgs.rhel8.toolchain.stdenv` (or `pkgs.rhel8.base.mkAutotoolsRuntime` for
+Autotools source packages) to build them and stage conventional `/usr` paths
 under their output directory. Adding an arbitrary Nixpkgs binary does not make
-its libc requirements compatible with this runtime.
+its libc requirements compatible with this runtime. Rootfs assembly rewrites
+ELF interpreters and build prefixes to FHS paths and fails if any file still
+names a `/nix/store/` path.
 
 All runtime packages use this flake's locked Nixpkgs and vendored patchelf definition,
-independently of the consuming package set. Consumers using the same runtime
-configuration can share the compiled packages through the Nix store or a cache.
+independently of the consuming package set. `mkEnv` launchers use the consuming
+package set for their own tools. Consumers using the same runtime configuration
+can share the compiled packages through the Nix store or a cache.

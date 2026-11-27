@@ -2,6 +2,7 @@
   pkgs,
   toolchain,
   bootstrapRuntime,
+  buildPatchelf,
 }:
 
 let
@@ -11,16 +12,29 @@ let
   srpmFiles = import ./core/rhel8-srpm-files.nix {
     inherit pkgs;
   };
-  oldGccHardeningDisable = [
-    "strictflexarrays1"
-    "zerocallusedregs"
-  ];
+  inherit (bootstrapRuntime)
+    fhsInputFlags
+    fhsPathRewrite
+    glibcRhelBuild
+    mkAutotoolsRuntime
+    mkRpmEntry
+    oldGccHardeningDisable
+    ;
+  patchPaths = files: map (name: "${files}/${name}");
 
-  # Build libzstd.so.1 from the pinned
-  # upstream source against this runtime's glibc, not the host NixOS libc.
+  # Build libzstd.so.1 from the RHEL 8.8 source package against this
+  # runtime's glibc.  The single downstream patch only edits a manual page.
   zstd = toolchain.stdenv.mkDerivation {
     pname = "zstd-rhel8-runtime";
-    inherit (pkgs.zstd) version src;
+    version = "1.4.4-1.el8";
+    src = pristineSource {
+      pname = "zstd";
+      version = "1.4.4-1.el8";
+      repository = "BaseOS";
+      srpm = "zstd-1.4.4-1.el8.src.rpm";
+      hash = "sha256-IlrJOXuhZjr9N8tloT2H0qdXdsyId5PCvYFAodqZl3c=";
+      archive = "zstd-1.4.4.tar.gz";
+    };
     nativeBuildInputs = [ toolchain.make ];
     dontConfigure = true;
     hardeningDisable = oldGccHardeningDisable;
@@ -35,6 +49,12 @@ let
       make -C lib install-shared PREFIX=/usr LIBDIR=/usr/lib64 DESTDIR="$out"
       runHook postInstall
     '';
+    passthru = {
+      appliedDownstreamPatches = [ ];
+      omittedDownstreamPatchCount = 1;
+      rhelBuild = "1.4.4-1.el8";
+      sourceRpm = "zstd-1.4.4-1.el8.src.rpm";
+    };
   };
 
   # Build a Python 2 interpreter against the RHEL 8 ABI.
@@ -63,124 +83,43 @@ let
       test -x "$out/usr/bin/python"
       # Autoconf records build-host install/mkdir in Python's configuration.
       # Runtime development metadata must refer to the FHS equivalents.
-      sed -i -E 's@/nix/store/[a-z0-9]{32}-coreutils-[^/]+/bin/@/usr/bin/@g' \
+      substituteInPlace \
         "$out/usr/lib/python2.7/_sysconfigdata.py" \
-        "$out/usr/lib/python2.7/config/Makefile"
+        "$out/usr/lib/python2.7/config/Makefile" \
+        --replace-fail "${pkgs.coreutils}/bin/" "/usr/bin/"
       rm -f "$out/usr/lib/python2.7/_sysconfigdata.pyc" \
         "$out/usr/lib/python2.7/_sysconfigdata.pyo"
       runHook postInstall
     '';
   };
 
-  mkAutotoolsRuntime =
-    {
-      pname,
-      version,
-      repository ? "BaseOS",
-      srpm,
-      hash,
-      archive,
-      patches ? [ ],
-      postUnpack ? "",
-      postPatch ? "",
-      nativeBuildInputs ? [ ],
-      buildInputs ? [ ],
-      configureFlags ? [ ],
-      preConfigureExtra ? "",
-      postInstall ? "",
-      omittedDownstreamPatchCount ? 0,
-    }:
-    toolchain.stdenv.mkDerivation {
-      inherit
-        pname
-        version
-        patches
-        postUnpack
-        postPatch
-        buildInputs
-        postInstall
-        ;
-      src = pristineSource {
-        inherit
-          pname
-          version
-          repository
-          srpm
-          hash
-          archive
-          ;
-      };
-      nativeBuildInputs = [ toolchain.make ] ++ nativeBuildInputs;
-      configureFlags = configureFlags ++ [
-        "--prefix=/usr"
-        "--libdir=/usr/lib64"
-        "--libexecdir=/usr/libexec"
-      ];
-      dontAddPrefix = true;
-      dontUpdateAutotoolsGnuConfigScripts = true;
-      dontPatchShebangs = true;
-      hardeningDisable = oldGccHardeningDisable;
-      doCheck = false;
-      preConfigure = ''
-        for fhs_input in ${pkgs.lib.escapeShellArgs buildInputs}; do
-          test ! -d "$fhs_input/usr/include" || \
-            CPPFLAGS="''${CPPFLAGS-} -I$fhs_input/usr/include"
-          for library_directory in "$fhs_input/usr/lib64" "$fhs_input/usr/lib"; do
-            test ! -d "$library_directory" || \
-              LDFLAGS="''${LDFLAGS-} -L$library_directory"
-            test ! -d "$library_directory/pkgconfig" || \
-              PKG_CONFIG_PATH="$library_directory/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          done
-          test ! -d "$fhs_input/usr/share/pkgconfig" || \
-            PKG_CONFIG_PATH="$fhs_input/usr/share/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-        done
-        export CPPFLAGS LDFLAGS PKG_CONFIG_PATH
-        ${preConfigureExtra}
-      '';
-      installPhase = ''
-        runHook preInstall
-        ${toolchain.make}/bin/make install DESTDIR="$out"
-        export FHS_PREFIX="$out/usr"
-        runHook postInstall
-      '';
-      postFixup = ''
-        if test -d "$out/usr/bin"; then
-          while IFS= read -r script; do
-            substituteInPlace "$script" \
-              --replace-warn "${pkgs.runtimeShell}" /bin/sh
-          done < <(grep -I -l -r -F "${pkgs.runtimeShell}" "$out/usr/bin" || true)
-        fi
-      '';
-      passthru = {
-        appliedDownstreamPatches = map builtins.baseNameOf patches;
-        inherit omittedDownstreamPatchCount;
-        rhelBuild = version;
-        sourceRpm = srpm;
-      };
-    };
-
+  # The first three patches are relative to the repository root above the
+  # expat/ source directory and therefore apply with -p2.
+  expatP2PatchNames = [
+    "expat-2.2.5-doc2man.patch"
+    "expat-2.2.5-CVE-2018-20843.patch"
+    "expat-2.2.5-CVE-2019-15903.patch"
+  ];
+  expatP1PatchNames = [
+    "expat-2.2.5-Detect-and-prevent-integer-overflow-in-XML_GetBuffer.patch"
+    "expat-2.2.5-Detect-and-prevent-troublesome-left-shifts.patch"
+    "expat-2.2.5-Prevent-integer-overflow-on-m_groupSize-in-function.patch"
+    "expat-2.2.5-Prevent-more-integer-overflows.patch"
+    "expat-2.2.5-Protect-against-malicious-namespace-declarations.patch"
+    "expat-2.2.5-Add-missing-validation-of-encoding.patch"
+    "expat-2.2.5-Prevent-integer-overflow-in-storeRawNames.patch"
+    "expat-2.2.5-Prevent-integer-overflow-in-copyString.patch"
+    "expat-2.2.5-Prevent-stack-exhaustion-in-build_model.patch"
+    "expat-2.2.5-Ensure-raw-tagnames-are-safe-exiting-internalEntityParser.patch"
+    "expat-2.2.5-CVE-2022-43680.patch"
+  ];
   expatPatchFiles = srpmFiles {
     pname = "expat-rhel8-patches";
     version = "2.2.5-11.el8";
     repository = "BaseOS";
     srpm = "expat-2.2.5-11.el8.src.rpm";
     hash = "sha256-vMkYihHmi66vCHFEgWR6A4QvghknDyk+f9kBtypV2Ag=";
-    files = [
-      "expat-2.2.5-doc2man.patch"
-      "expat-2.2.5-CVE-2018-20843.patch"
-      "expat-2.2.5-CVE-2019-15903.patch"
-      "expat-2.2.5-Detect-and-prevent-integer-overflow-in-XML_GetBuffer.patch"
-      "expat-2.2.5-Detect-and-prevent-troublesome-left-shifts.patch"
-      "expat-2.2.5-Prevent-integer-overflow-on-m_groupSize-in-function.patch"
-      "expat-2.2.5-Prevent-more-integer-overflows.patch"
-      "expat-2.2.5-Protect-against-malicious-namespace-declarations.patch"
-      "expat-2.2.5-Add-missing-validation-of-encoding.patch"
-      "expat-2.2.5-Prevent-integer-overflow-in-storeRawNames.patch"
-      "expat-2.2.5-Prevent-integer-overflow-in-copyString.patch"
-      "expat-2.2.5-Prevent-stack-exhaustion-in-build_model.patch"
-      "expat-2.2.5-Ensure-raw-tagnames-are-safe-exiting-internalEntityParser.patch"
-      "expat-2.2.5-CVE-2022-43680.patch"
-    ];
+    files = expatP2PatchNames ++ expatP1PatchNames;
   };
   expat = mkAutotoolsRuntime {
     pname = "expat-rhel8-runtime";
@@ -193,24 +132,11 @@ let
       pkgs.autoreconfHook
       pkgs.docbook2x
     ];
-    patches = map (name: "${expatPatchFiles}/${name}") [
-      "expat-2.2.5-Detect-and-prevent-integer-overflow-in-XML_GetBuffer.patch"
-      "expat-2.2.5-Detect-and-prevent-troublesome-left-shifts.patch"
-      "expat-2.2.5-Prevent-integer-overflow-on-m_groupSize-in-function.patch"
-      "expat-2.2.5-Prevent-more-integer-overflows.patch"
-      "expat-2.2.5-Protect-against-malicious-namespace-declarations.patch"
-      "expat-2.2.5-Add-missing-validation-of-encoding.patch"
-      "expat-2.2.5-Prevent-integer-overflow-in-storeRawNames.patch"
-      "expat-2.2.5-Prevent-integer-overflow-in-copyString.patch"
-      "expat-2.2.5-Prevent-stack-exhaustion-in-build_model.patch"
-      "expat-2.2.5-Ensure-raw-tagnames-are-safe-exiting-internalEntityParser.patch"
-      "expat-2.2.5-CVE-2022-43680.patch"
-    ];
-    postPatch = ''
-      patch -p2 < ${expatPatchFiles}/expat-2.2.5-doc2man.patch
-      patch -p2 < ${expatPatchFiles}/expat-2.2.5-CVE-2018-20843.patch
-      patch -p2 < ${expatPatchFiles}/expat-2.2.5-CVE-2019-15903.patch
-    '';
+    patches = patchPaths expatPatchFiles expatP1PatchNames;
+    postPatch = pkgs.lib.concatMapStrings (
+      name: "patch -p2 < ${expatPatchFiles}/${name}\n"
+    ) expatP2PatchNames;
+    appliedDownstreamPatches = expatP2PatchNames ++ expatP1PatchNames;
     configureFlags = [
       "--disable-static"
       "--with-docbook"
@@ -242,7 +168,7 @@ let
       pkgs.pkg-config
     ];
     buildInputs = [ toolchain.zlib ];
-    patches = map (name: "${libpngPatchFiles}/${name}") [
+    patches = patchPaths libpngPatchFiles [
       "libpng-multilib.patch"
       "libpng-fix-arm-neon.patch"
       "libpng-CVE-2018-13785.patch"
@@ -281,7 +207,7 @@ let
       pkgs.autoreconfHook
       pkgs.nasm
     ];
-    patches = map (name: "${libjpegPatchFiles}/${name}") [
+    patches = patchPaths libjpegPatchFiles [
       "libjpeg-turbo14-noinst.patch"
       "libjpeg-turbo-header-files.patch"
       "libjpeg-turbo-CVE-2018-11813.patch"
@@ -315,7 +241,7 @@ let
     hash = "sha256-44Jttcw16Qy/PYO3zz74N8lME5MqQmjhH7K35BpLv88=";
     archive = "readline-7.0.tar.gz";
     buildInputs = [ bootstrapRuntime.ncurses ];
-    patches = map (name: "${readlinePatchFiles}/${name}") [
+    patches = patchPaths readlinePatchFiles [
       "Readline-7.0-patch-1.patch"
       "Readline-7.0-patch-2.patch"
       "Readline-7.0-patch-3.patch"
@@ -359,38 +285,35 @@ let
     hash = "sha256-8ZGokx6RfpAkK3/2SIQdYxZ8OQJgR0wb7wyWTTkMIE0=";
     files = makePatchNames;
   };
-  runtimeMake =
-    (mkAutotoolsRuntime {
-      pname = "make-rhel8-runtime";
-      version = "4.2.1-11.el8";
-      srpm = "make-4.2.1-11.el8.src.rpm";
-      hash = "sha256-8ZGokx6RfpAkK3/2SIQdYxZ8OQJgR0wb7wyWTTkMIE0=";
-      archive = "make-4.2.1.tar.bz2";
-      nativeBuildInputs = [ pkgs.texinfo ];
-      patches = map (name: "${makePatchFiles}/${name}") makePatchNames;
-      postPatch = ''
-        find . \
-          \( -name configure -o -name aclocal.m4 -o -name config.h.in \
-            -o -name Makefile.in \) \
-          -exec touch {} +
-      '';
-      configureFlags = [ "--without-guile" ];
-      postInstall = ''
-        rm -rf "$FHS_PREFIX/share"
-      '';
-    }).overrideAttrs
-      (_: {
-        # Keep the ELF produced by the RHEL source link untouched.
-        dontPatchELF = true;
-        postConfigure = ''
-          # The SRPM ships its generated Autotools files.  Keep make from trying to
-          # regenerate them merely because the Nix sandbox normalizes mtimes.
-          find . \
-            \( -name config.h.in -o -name Makefile.in \) \
-            -exec touch {} +
-          touch config.status config.h Makefile
-        '';
-      });
+  runtimeMake = mkAutotoolsRuntime {
+    pname = "make-rhel8-runtime";
+    version = "4.2.1-11.el8";
+    srpm = "make-4.2.1-11.el8.src.rpm";
+    hash = "sha256-8ZGokx6RfpAkK3/2SIQdYxZ8OQJgR0wb7wyWTTkMIE0=";
+    archive = "make-4.2.1.tar.bz2";
+    nativeBuildInputs = [ pkgs.texinfo ];
+    patches = patchPaths makePatchFiles makePatchNames;
+    # The SRPM ships its generated Autotools files.  Keep make from trying to
+    # regenerate them merely because patching and the Nix sandbox change mtimes.
+    postPatch = ''
+      find . \
+        \( -name configure -o -name aclocal.m4 -o -name config.h.in \
+          -o -name Makefile.in \) \
+        -exec touch {} +
+    '';
+    postConfigure = ''
+      find . \
+        \( -name config.h.in -o -name Makefile.in \) \
+        -exec touch {} +
+      touch config.status config.h Makefile
+    '';
+    configureFlags = [ "--without-guile" ];
+    postInstall = ''
+      rm -rf "$FHS_PREFIX/share"
+    '';
+    # Keep the ELF produced by the RHEL source link untouched.
+    dontPatchELF = true;
+  };
 
   onigurumaPatchFiles = srpmFiles {
     pname = "oniguruma-rhel8-patches";
@@ -400,25 +323,22 @@ let
     hash = "sha256-kJ5fBRamqzNPMTuunV6ctrriOg/q0miQUrUMnyNGIr4=";
     files = [ "oniguruma-6.8.2-CVE-2019-13225-fix.patch" ];
   };
-  oniguruma =
-    (mkAutotoolsRuntime {
-      pname = "oniguruma-rhel8-runtime";
-      version = "6.8.2-2.el8";
-      repository = "AppStream";
-      srpm = "oniguruma-6.8.2-2.el8.src.rpm";
-      hash = "sha256-kJ5fBRamqzNPMTuunV6ctrriOg/q0miQUrUMnyNGIr4=";
-      archive = "onig-6.8.2.tar.gz";
-      patches = [
-        "${onigurumaPatchFiles}/oniguruma-6.8.2-CVE-2019-13225-fix.patch"
-      ];
-      configureFlags = [
-        "--disable-silent-rules"
-        "--disable-static"
-      ];
-    }).overrideAttrs
-      (_: {
-        dontPatchELF = true;
-      });
+  oniguruma = mkAutotoolsRuntime {
+    pname = "oniguruma-rhel8-runtime";
+    version = "6.8.2-2.el8";
+    repository = "AppStream";
+    srpm = "oniguruma-6.8.2-2.el8.src.rpm";
+    hash = "sha256-kJ5fBRamqzNPMTuunV6ctrriOg/q0miQUrUMnyNGIr4=";
+    archive = "onig-6.8.2.tar.gz";
+    patches = [
+      "${onigurumaPatchFiles}/oniguruma-6.8.2-CVE-2019-13225-fix.patch"
+    ];
+    configureFlags = [
+      "--disable-silent-rules"
+      "--disable-static"
+    ];
+    dontPatchELF = true;
+  };
 
   jqPatchNames = [
     "0000-jq-decimal-literal-number.patch"
@@ -433,46 +353,43 @@ let
     hash = "sha256-7u5qAGae3y6/PliuleORpSTMuaOBz1FBoDbxZMY77Qc=";
     files = jqPatchNames;
   };
-  jq =
-    (mkAutotoolsRuntime {
-      pname = "jq-rhel8-runtime";
-      version = "1.6-6.el8";
-      repository = "AppStream";
-      srpm = "jq-1.6-6.el8.src.rpm";
-      hash = "sha256-7u5qAGae3y6/PliuleORpSTMuaOBz1FBoDbxZMY77Qc=";
-      archive = "jq-1.6.tar.gz";
-      nativeBuildInputs = [
-        pkgs.autoreconfHook
-        pkgs.bison
-        pkgs.flex
-      ];
-      buildInputs = [ oniguruma ];
-      patches = map (name: "${jqPatchFiles}/${name}") jqPatchNames;
-      configureFlags = [
-        "--disable-docs"
-        "--disable-maintainer-mode"
-        "--disable-static"
-        "--with-oniguruma=${oniguruma}/usr"
-      ];
-      preConfigureExtra = ''
-        # libtool links the jq executable against the just-built libjq.  Keep
-        # Nix's compiler wrapper from turning that temporary .libs directory
-        # into a runtime search path; the installed RHEL layout uses /usr/lib64.
-        export NIX_DONT_SET_RPATH=1
-      '';
-    }).overrideAttrs
-      (_: {
-        dontPatchELF = true;
-        postConfigure = ''
-          # RHEL installs both jq and libjq below /usr.  Make libtool emit that FHS
-          # runtime path at link time, instead of recording its temporary .libs
-          # directory and repairing the binary after the fact.
-          substituteInPlace libtool \
-            --replace-fail \
-              'hardcode_libdir_flag_spec="\$wl-rpath \$wl\$libdir"' \
-              'hardcode_libdir_flag_spec="-Wl,-rpath,/usr/lib64"'
-        '';
-      });
+  jq = mkAutotoolsRuntime {
+    pname = "jq-rhel8-runtime";
+    version = "1.6-6.el8";
+    repository = "AppStream";
+    srpm = "jq-1.6-6.el8.src.rpm";
+    hash = "sha256-7u5qAGae3y6/PliuleORpSTMuaOBz1FBoDbxZMY77Qc=";
+    archive = "jq-1.6.tar.gz";
+    nativeBuildInputs = [
+      pkgs.autoreconfHook
+      pkgs.bison
+      pkgs.flex
+    ];
+    buildInputs = [ oniguruma ];
+    patches = patchPaths jqPatchFiles jqPatchNames;
+    configureFlags = [
+      "--disable-docs"
+      "--disable-maintainer-mode"
+      "--disable-static"
+      "--with-oniguruma=${oniguruma}/usr"
+    ];
+    preConfigureExtra = ''
+      # libtool links the jq executable against the just-built libjq.  Keep
+      # Nix's compiler wrapper from turning that temporary .libs directory
+      # into a runtime search path; the installed RHEL layout uses /usr/lib64.
+      export NIX_DONT_SET_RPATH=1
+    '';
+    # RHEL installs both jq and libjq below /usr.  Make libtool emit that FHS
+    # runtime path at link time, instead of recording its temporary .libs
+    # directory and repairing the binary after the fact.
+    postConfigure = ''
+      substituteInPlace libtool \
+        --replace-fail \
+          'hardcode_libdir_flag_spec="\$wl-rpath \$wl\$libdir"' \
+          'hardcode_libdir_flag_spec="-Wl,-rpath,/usr/lib64"'
+    '';
+    dontPatchELF = true;
+  };
 
   # The workload compiler is assembled only from the RHEL 8 GCC, binutils, and
   # make source builds.  Export it as an already-normalized /usr overlay so the
@@ -482,7 +399,7 @@ let
       {
         allowedReferences = [ ];
         nativeBuildInputs = [
-          pkgs.nukeReferences
+          pkgs.binutils
           pkgs.perl
         ];
         passthru = {
@@ -508,74 +425,57 @@ let
         ln -s gcc "$out/usr/bin/cc"
         cp -aL ${toolchain.gcc}/lib/gcc/. "$out/usr/lib64/gcc/"
         cp -aL ${toolchain.gcc}/libexec/. "$out/usr/libexec/"
-        chmod -R u+w "$out/usr/libexec"
-        find "$out/usr/libexec" -type f -name '*.la' -delete
         cp -aL ${toolchain.binutils}/lib/. "$out/usr/lib64/"
         chmod u+w "$out/usr/lib64"
-        cp -aL ${toolchain.flex}/lib/libfl.so* "$out/usr/lib64/"
+        cp -a ${toolchain.flex}/lib/libfl.so* "$out/usr/lib64/"
+        # gmp, mpfr, and zlib are already provided by the base runtime; add
+        # only the compiler-only host libraries (mpc and isl).
         for dependency_library_root in \
-          ${toolchain.gmp}/lib \
-          ${toolchain.mpfr}/lib \
           ${toolchain.libmpc}/lib \
-          ${toolchain.isl}/lib \
-          ${toolchain.zlib}/lib; do
-          cp -aL "$dependency_library_root"/*.so* "$out/usr/lib64/"
+          ${toolchain.isl}/lib; do
+          cp -a "$dependency_library_root"/*.so* "$out/usr/lib64/"
         done
         if test -d ${toolchain.gcc}/include; then
           cp -aL ${toolchain.gcc}/include/. "$out/usr/include/"
         fi
+        chmod -R u+w "$out"
+        find "$out/usr/libexec" "$out/usr/lib64" -type f -name '*.la' -delete
 
         # Convert the source-built RHEL tools into a self-contained FHS payload.
-        # Every replacement is fixed-width, so no ELF section or program header is
-        # moved.  This is deliberately done without patchelf: these tools are added
-        # after the generated installer root is complete, and must retain their
-        # original RHEL ELF layout.
-        chmod -R u+w "$out"
-        export OLD_INTERPRETER=${toolchain.glibc.out}/lib/ld-linux-x86-64.so.2
-        reference_manifest="$TMPDIR/rhel-build-tool-reference-files"
-        grep -R -a -F -l -Z /nix/store/ "$out" > "$reference_manifest" || true
-        xargs -0 -r perl -0pi -e '
-              sub padded_path {
-                my ($old, $new, $padding) = @_;
-                die "FHS replacement is longer" if length($new) > length($old);
-                return $new . ($padding x (length($old) - length($new)));
-              }
-
-              my $old = $ENV{"OLD_INTERPRETER"};
-              my $new = "/lib64/ld-linux-x86-64.so.2";
-              my $replacement = padded_path($old, $new, "\0");
-              s{\Q$old\E}{$replacement}g;
-
-              s{
-                (/nix/store/[0-9a-z]{32}-[^/\x00:\n]+)
-                (/(?:usr/lib64|usr/lib|libexec|lib64|lib|include))?
-              }{
-                my $suffix = defined($2) ? $2 : "";
-                my $target =
-                  $suffix eq "/lib" || $suffix eq "/lib64" ||
-                  $suffix eq "/usr/lib" || $suffix eq "/usr/lib64"
-                    ? "/usr/lib64" :
-                  $suffix eq "/libexec" ? "/usr/libexec" :
-                  $suffix eq "/include" ? "/usr/include" :
-                  "/usr";
-                padded_path($&, $target, "/");
-              }gex;
-            ' < "$reference_manifest"
+        # Dynamic executables were already stripped before patchelf 0.15.2
+        # rewrote their PT_LOAD layout (re-running newer binutils strip after
+        # patchelf drops .dynsym from segments); strip only relocatable .o/.a
+        # objects.  Shrinking PT_INTERP to /lib64 and dropping RUNPATH never
+        # grows an ELF segment.
         while IFS= read -r -d $'\0' file; do
-          nuke-refs "$file"
-        done < "$reference_manifest"
-        if grep -R -a -F -l /nix/store/ "$out" > "$TMPDIR/rhel-reference-audit"; then
-          echo "RHEL build tools retain Nix paths:" >&2
-          head -n 20 "$TMPDIR/rhel-reference-audit" >&2
+          if ${buildPatchelf}/bin/patchelf --print-rpath "$file" >/dev/null 2>&1; then
+            if ${buildPatchelf}/bin/patchelf --print-interpreter "$file" >/dev/null 2>&1; then
+              ${buildPatchelf}/bin/patchelf \
+                --set-interpreter /lib64/ld-linux-x86-64.so.2 "$file"
+            fi
+            ${buildPatchelf}/bin/patchelf --remove-rpath "$file"
+          elif [[ "$file" == *.o || "$file" == *.a ]] || readelf -h "$file" >/dev/null 2>&1; then
+            strip --strip-debug "$file"
+          fi
+        done < <(find "$out" -type f -print0)
+
+        # GCC and binutils still compile in their configured prefixes (search
+        # directories, plugin headers, linker scripts).  Map each one to the FHS
+        # directory that holds the same files, then audit the whole payload.
+        { grep -r -a -F -l -Z /nix/store/ "$out" || true; } \
+          | xargs -0 -r perl -0777 -pi ${fhsPathRewrite}
+        if grep -r -a -F -l /nix/store/ "$out" >"$TMPDIR/store-path-audit"; then
+          echo "RHEL build tools retain build paths:" >&2
+          head -n 20 "$TMPDIR/store-path-audit" >&2
           exit 1
         fi
       '';
 
-  utilLinuxTools = toolchain.stdenv.mkDerivation {
-    pname = "util-linux-tools-rhel8-runtime";
+  utilLinux = toolchain.stdenv.mkDerivation {
+    pname = "util-linux-rhel8-runtime";
     version = "2.32.1-42.el8_8";
     src = pristineSource {
-      pname = "util-linux-getopt";
+      pname = "util-linux";
       version = "2.32.1-42.el8_8";
       repository = "BaseOS";
       srpm = "util-linux-2.32.1-42.el8_8.src.rpm";
@@ -584,7 +484,6 @@ let
     };
     nativeBuildInputs = [
       toolchain.make
-      pkgs.patchelf
       pkgs.pkg-config
     ];
     configureFlags = [
@@ -597,38 +496,14 @@ let
     dontAddPrefix = true;
     dontUpdateAutotoolsGnuConfigScripts = true;
     dontPatchShebangs = true;
-    hardeningDisable = oldGccHardeningDisable;
-    doCheck = false;
-    buildPhase = ''
-      runHook preBuild
-      ${toolchain.make}/bin/make dmesg getopt lscpu
-      runHook postBuild
-    '';
-    installPhase = ''
-      runHook preInstall
-      install -D -m755 dmesg "$out/usr/bin/dmesg"
-      install -D -m755 getopt "$out/usr/bin/getopt"
-      install -D -m755 .libs/lscpu "$out/usr/bin/lscpu"
-      patchelf --remove-rpath "$out/usr/bin/lscpu"
-      mkdir -p "$out/usr/lib64"
-      cp -a .libs/libsmartcols.so* "$out/usr/lib64/"
-      runHook postInstall
-    '';
-    passthru = {
-      appliedDownstreamPatches = [ ];
-      omittedDownstreamPatchCount = 95;
-      rhelBuild = "2.32.1-42.el8_8";
-      sourceRpm = "util-linux-2.32.1-42.el8_8.src.rpm";
-    };
-  };
-
-  workloadUtilLinuxTools = utilLinuxTools.overrideAttrs (old: {
     dontPatchELF = true;
-    nativeBuildInputs = builtins.filter (input: input != pkgs.patchelf) old.nativeBuildInputs;
-    postConfigure = (old.postConfigure or "") + ''
-      # Link directly for the installed RHEL FHS layout.  This prevents
-      # libtool from embedding its /build .libs directories and avoids any
-      # post-link ELF rewriting.
+    hardeningDisable = oldGccHardeningDisable;
+    enableParallelBuilding = true;
+    doCheck = false;
+    # Link directly for the installed RHEL FHS layout.  This prevents libtool
+    # from embedding its /build .libs directories and avoids any post-link ELF
+    # rewriting.
+    postConfigure = ''
       substituteInPlace libtool \
         --replace-fail \
           'hardcode_libdir_flag_spec="\$wl-rpath \$wl\$libdir"' \
@@ -636,7 +511,8 @@ let
     '';
     buildPhase = ''
       runHook preBuild
-      ${toolchain.make}/bin/make dmesg getopt lscpu findmnt setsid flock
+      ${toolchain.make}/bin/make -j"$NIX_BUILD_CORES" \
+        dmesg getopt lscpu findmnt setsid flock
       runHook postBuild
     '';
     installPhase = ''
@@ -656,7 +532,13 @@ let
         "$out/usr/lib64/"
       runHook postInstall
     '';
-  });
+    passthru = {
+      appliedDownstreamPatches = [ ];
+      omittedDownstreamPatchCount = 95;
+      rhelBuild = "2.32.1-42.el8_8";
+      sourceRpm = "util-linux-2.32.1-42.el8_8.src.rpm";
+    };
+  };
 
   iproutePatchFiles = srpmFiles {
     pname = "iproute-rhel8-patches";
@@ -680,7 +562,7 @@ let
       hash = "sha256-d7QB85VXYzgbvu8yPcXUJdqQsLnGtU1gg54NVLUvLc4=";
       archive = "iproute2-5.18.0.tar.xz";
     };
-    patches = map (name: "${iproutePatchFiles}/${name}") [
+    patches = patchPaths iproutePatchFiles [
       "0001-Update-kernel-headers.patch"
       "0002-macvlan-Add-bclim-parameter.patch"
     ];
@@ -690,6 +572,7 @@ let
     ];
     dontPatchShebangs = true;
     hardeningDisable = oldGccHardeningDisable;
+    enableParallelBuilding = true;
     doCheck = false;
     configurePhase = ''
       runHook preConfigure
@@ -698,7 +581,7 @@ let
     '';
     buildPhase = ''
       runHook preBuild
-      ${toolchain.make}/bin/make SUBDIRS="lib ip" all
+      ${toolchain.make}/bin/make -j"$NIX_BUILD_CORES" SUBDIRS="lib ip" all
       runHook postBuild
     '';
     installPhase = ''
@@ -728,6 +611,43 @@ let
       "--disable-gssapi"
     ];
     omittedDownstreamPatchCount = 9;
+  };
+
+  # RHEL 8 carries the standalone NSS libnsl as libnsl2.  glibc 2.28 supplies
+  # the legacy libnsl.so.1 ABI; this adds libnsl.so.2, matching the 32-bit
+  # runtime.  Its single downstream patch only adds a stdint.h include that
+  # the GCC 8 headers make unnecessary, so the source remains pristine.
+  libnsl2 = mkAutotoolsRuntime {
+    pname = "libnsl2-rhel8-runtime";
+    version = "1.2.0-2.20180605git4a062cf.el8";
+    srpm = "libnsl2-1.2.0-2.20180605git4a062cf.el8.src.rpm";
+    hash = "sha256-k0mOyOFxYbkOp/GAnQxYilJkQKh2F0/6/XopNvATA90=";
+    archive = "libnsl-4a062cf4180d99371198951e4ea5b4550efd58a3.tar.gz";
+    nativeBuildInputs = [
+      pkgs.autoconf
+      pkgs.automake
+      pkgs.gettext
+      pkgs.libtool
+      pkgs.pkg-config
+    ];
+    buildInputs = [ libtirpc ];
+    # This Git snapshot has no generated configure script.  New autotools
+    # report its old maintainer macros; neither changes generated code.  The
+    # snapshot's historical `-W` warning set flags the canonical SunRPC
+    # xdrproc_t adapter casts, so keep its documented -Wall baseline.  The
+    # staged libtirpc.pc names /usr, so point configure at the staged files.
+    preConfigureExtra = ''
+      autoreconf -fiv \
+        --warnings=no-obsolete,no-portability,no-unsupported
+      substituteInPlace configure \
+        --replace-fail \
+          'test -n "$GCC" && WARNFLAGS="-W -Wall -Wbad-function-cast -Wcast-align -Winline -Wnested-externs -Wshadow -Wmissing-declarations -Wmissing-prototypes -Wstrict-prototypes -Wundef"' \
+          'test -n "$GCC" && WARNFLAGS="-Wall"'
+      export TIRPC_CFLAGS="-I${libtirpc}/usr/include/tirpc"
+      export TIRPC_LIBS="-L${libtirpc}/usr/lib64 -ltirpc"
+    '';
+    configureFlags = [ "--disable-static" ];
+    omittedDownstreamPatchCount = 1;
   };
 
   numactlPatches = [
@@ -760,7 +680,7 @@ let
     hash = "sha256-k6/GPdSuZ6UyUUqZiCxeOu1kTVgUZKq4rrk35W+Qb3I=";
     archive = "numactl-2.0.12.tar.gz";
     nativeBuildInputs = [ pkgs.autoreconfHook ];
-    patches = map (name: "${numactlPatchFiles}/${name}") numactlPatches;
+    patches = patchPaths numactlPatchFiles numactlPatches;
     configureFlags = [ "--disable-static" ];
   };
 
@@ -794,7 +714,7 @@ let
       bootstrapRuntime.libXext
       pkgs.xorgproto
     ];
-    patches = map (name: "${libXpPatchFiles}/${name}") [
+    patches = patchPaths libXpPatchFiles [
       "add-proto-files.patch"
       "0001-Fix-a-memory-leak-on-the-error-path-in-XpGetLocaleNe.patch"
     ];
@@ -836,20 +756,9 @@ let
     buildInputs = mesaBuildInputs;
     dontPatchShebangs = true;
     hardeningDisable = oldGccHardeningDisable;
+    enableParallelBuilding = true;
     doCheck = false;
-    preConfigure = ''
-      for fhs_input in ${pkgs.lib.escapeShellArgs mesaBuildInputs}; do
-        test ! -d "$fhs_input/usr/include" || \
-          CPPFLAGS="''${CPPFLAGS-} -I$fhs_input/usr/include"
-        for library_directory in "$fhs_input/usr/lib64" "$fhs_input/usr/lib"; do
-          test ! -d "$library_directory" || \
-            LDFLAGS="''${LDFLAGS-} -L$library_directory"
-          test ! -d "$library_directory/pkgconfig" || \
-            PKG_CONFIG_PATH="$library_directory/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-        done
-      done
-      export CPPFLAGS LDFLAGS PKG_CONFIG_PATH
-    '';
+    preConfigure = fhsInputFlags mesaBuildInputs;
     configurePhase = ''
       runHook preConfigure
       meson setup build \
@@ -924,7 +833,7 @@ let
       pkgs.pkg-config
     ];
     buildInputs = [ mesa ];
-    patches = map (name: "${gluPatchFiles}/${name}") [
+    patches = patchPaths gluPatchFiles [
       "0001-glu-initialize-PriorityQ-order-field-to-NULL-in-pqNe.patch"
       "0002-Add-D-N-DEBUG-to-CFLAGS-dependent-on-enable-debug.patch"
       "0003-Fix-build-error.patch"
@@ -991,24 +900,25 @@ let
       bootstrapRuntime.libXt
       pkgs.xorgproto
     ];
-    patches =
-      (map (name: "${motifPatchFiles}/${name}") [
-        "motif-2.3.4-no_demos.patch"
-        "openMotif-2.2.3-uil_lib.patch"
-        "openMotif-2.3.0-rgbtxt.patch"
-        "motif-2.3.4-mwmrc_dir.patch"
-        "motif-2.3.4-bindings.patch"
-        "openMotif-2.3.0-no_X11R6.patch"
-        "motif-2.3.4-Fix-issues-with-Werror-format-security.patch"
-        "openmotif-2.3.1-rhbz_997241.patch"
-        "motif-2.3.5-motifzone_1654.patch"
-        "motif-2.3.4-motifzone_1564-88bdce1.patch"
-        "revert-of-motifzone_1565.patch"
-        "motifzone_1660.patch"
-        "motifzone_1612.patch"
-        "0001-EditresCom-Fix-build-with-modern-systems.patch"
-      ])
-      ++ [ ./motif-flex-main.patch ];
+    patches = patchPaths motifPatchFiles [
+      "motif-2.3.4-no_demos.patch"
+      "openMotif-2.2.3-uil_lib.patch"
+      "openMotif-2.3.0-rgbtxt.patch"
+      "motif-2.3.4-mwmrc_dir.patch"
+      "motif-2.3.4-bindings.patch"
+      "openMotif-2.3.0-no_X11R6.patch"
+      "motif-2.3.4-Fix-issues-with-Werror-format-security.patch"
+      "openmotif-2.3.1-rhbz_997241.patch"
+      "motif-2.3.5-motifzone_1654.patch"
+      "motif-2.3.4-motifzone_1564-88bdce1.patch"
+      "revert-of-motifzone_1565.patch"
+      "motifzone_1660.patch"
+      "motifzone_1612.patch"
+      "0001-EditresCom-Fix-build-with-modern-systems.patch"
+    ];
+    # Repository-local fix: give the flex-generated wmluiltok lexer the main
+    # entry point its build expects.
+    localPatches = [ ./motif-flex-main.patch ];
     postPatch = ''
       touch AUTHORS NEWS
     '';
@@ -1055,6 +965,7 @@ let
     postPatch = "cp ${compatOpenSslSourceFiles}/ec_curve.c crypto/ec/ec_curve.c";
     dontPatchShebangs = true;
     hardeningDisable = oldGccHardeningDisable;
+    enableParallelBuilding = true;
     doCheck = false;
     configurePhase = ''
       runHook preConfigure
@@ -1099,39 +1010,6 @@ let
       rhelBuild = "1.0.2o-4.el8_6";
       sourceRpm = "compat-openssl10-1.0.2o-4.el8_6.src.rpm";
     };
-  };
-
-  netSnmpGet = mkAutotoolsRuntime {
-    pname = "net-snmp-get-rhel8-runtime";
-    version = "5.8-27.el8_8.1";
-    repository = "BaseOS";
-    srpm = "net-snmp-5.8-27.el8_8.1.src.rpm";
-    hash = "sha256-OY7Lmq92tv2suypiOud1OhzxMNHVHInVAUbfwTMVyCk=";
-    archive = "net-snmp-5.8.tar.gz";
-    nativeBuildInputs = [ pkgs.perl ];
-    buildInputs = [ bootstrapRuntime.openssl ];
-    configureFlags = [
-      "--disable-embedded-perl"
-      "--disable-manuals"
-      "--with-default-snmp-version=3"
-      "--with-logfile=/var/log/snmpd.log"
-      "--with-persistent-directory=/var/lib/net-snmp"
-      "--with-sys-contact=root@localhost"
-      "--with-sys-location=Unknown"
-      "--without-elf"
-      "--without-libwrap"
-      "--without-perl-modules"
-      "--without-python-modules"
-      "--without-rpm"
-      "--without-selinux"
-    ];
-    postInstall = ''
-      test -x "$FHS_PREFIX/bin/snmpget"
-      install -m755 "$FHS_PREFIX/bin/snmpget" "$TMPDIR/snmpget"
-      rm -rf "$FHS_PREFIX"
-      mkdir -p "$FHS_PREFIX/bin"
-      install -m755 "$TMPDIR/snmpget" "$FHS_PREFIX/bin/snmpget"
-    '';
   };
 
   redhatLsbPatchFiles = srpmFiles {
@@ -1185,166 +1063,117 @@ let
     };
   };
 
-  rdmaProviderConfig =
-    pkgs.runCommand "rdma-core-provider-config-rhel8-44.0-2.el8.1"
-      {
-        passthru = {
-          appliedDownstreamPatches = [ ];
-          omittedDownstreamPatchCount = 8;
-          rhelBuild = "44.0-2.el8.1";
-          sourceRpm = "rdma-core-44.0-2.el8.1.src.rpm";
-        };
-      }
-      ''
-        mkdir -p "$out/usr/etc/libibverbs.d"
-        for provider in \
-          bnxt_re cxgb4 efa erdma hfi1verbs hns ipathverbs irdma mana mlx4 \
-          mlx5 mthca ocrdma qedr rxe siw vmw_pvrdma; do
-          test -r ${bootstrapRuntime.rdmaCore}/usr/lib64/libibverbs/lib$provider-rdmav34.so
-          printf 'driver %s\n' "$provider" \
-            > "$out/usr/etc/libibverbs.d/$provider.driver"
-        done
-      '';
-
-  glibcDevelopmentFiles =
-    pkgs.runCommand "glibc-development-files-rhel8-2.28-225.el8_8.6"
-      { nativeBuildInputs = [ pkgs.xz ]; }
-      ''
-        mkdir -p "$out/usr/share/rhel8-glibc-devel"
-        for start_file in crt1.o crti.o crtn.o Scrt1.o; do
-          install -m444 ${toolchain.glibc.out}/lib/$start_file \
-            "$out/usr/share/rhel8-glibc-devel/$start_file"
-        done
-        for linker_file in libc_nonshared.a libmvec_nonshared.a; do
-          xz --compress --stdout ${toolchain.glibc.out}/lib/$linker_file \
-            > "$out/usr/share/rhel8-glibc-devel/$linker_file.xz"
-        done
-        cat > "$out/usr/share/rhel8-glibc-devel/libc.so" <<'EOF'
-        /* GNU ld script */
-        OUTPUT_FORMAT(elf64-x86-64)
-        GROUP ( /usr/lib64/libc.so.6 /usr/lib64/libc_nonshared.a AS_NEEDED ( /usr/lib64/ld-linux-x86-64.so.2 ) )
-        EOF
-        cat > "$out/usr/share/rhel8-glibc-devel/libm.so" <<'EOF'
-        /* GNU ld script */
-        OUTPUT_FORMAT(elf64-x86-64)
-        GROUP ( /usr/lib64/libm.so.6 AS_NEEDED ( /usr/lib64/libmvec_nonshared.a /usr/lib64/libmvec.so.1 ) )
-        EOF
-        chmod 0444 \
-          "$out/usr/share/rhel8-glibc-devel/libc.so" \
-          "$out/usr/share/rhel8-glibc-devel/libm.so"
-      '';
-
-  baseRpmDatabaseEntries = [
+  rpmDatabaseEntries = map mkRpmEntry [
+    {
+      name = "make";
+      epoch = "1";
+      source = runtimeMake;
+    }
+    {
+      name = "gcc";
+      source = rhelBuildTools;
+      rhelBuild = "8.5.0-18.el8";
+    }
+    {
+      name = "binutils";
+      source = rhelBuildTools;
+      rhelBuild = "2.30-119.el8_8.2";
+    }
+    {
+      name = "oniguruma";
+      source = oniguruma;
+    }
+    {
+      name = "jq";
+      source = jq;
+    }
+    {
+      name = "libtirpc";
+      source = libtirpc;
+    }
+    {
+      name = "libnsl2";
+      source = libnsl2;
+    }
+    {
+      name = "libzstd";
+      source = zstd;
+    }
+    {
+      name = "numactl-libs";
+      source = numactl;
+    }
+    {
+      name = "sqlite-libs";
+      source = sqlite;
+    }
+    {
+      name = "util-linux";
+      source = utilLinux;
+    }
+    {
+      name = "iproute";
+      source = iproute;
+    }
     {
       name = "redhat-lsb-core";
-      epoch = "0";
-      version = "4.1";
-      release = "47.el8";
-      arch = "x86_64";
       source = redhatLsbCore;
     }
     {
       name = "mesa-libGL";
-      epoch = "0";
-      version = "22.3.0";
-      release = "2.el8";
-      arch = "x86_64";
       source = mesa;
     }
     {
       name = "mesa-libGLU";
-      epoch = "0";
-      version = "9.0.0";
-      release = "15.el8";
-      arch = "x86_64";
       source = mesaLibGLU;
     }
     {
       name = "motif";
-      epoch = "0";
-      version = "2.3.4";
-      release = "19.el8";
-      arch = "x86_64";
       source = motif;
     }
     {
       name = "xorg-x11-xbitmaps";
-      epoch = "0";
-      version = "1.1.1";
-      release = "13.el8";
-      arch = "noarch";
       source = xbitmaps;
+      arch = "noarch";
     }
     {
       name = "libXp";
-      epoch = "0";
-      version = "1.0.3";
-      release = "3.el8";
-      arch = "x86_64";
       source = libXp;
     }
     {
       name = "libpng";
       epoch = "2";
-      version = "1.6.34";
-      release = "5.el8";
-      arch = "x86_64";
       source = libpng;
     }
     {
       name = "libjpeg-turbo";
-      epoch = "0";
-      version = "1.5.3";
-      release = "12.el8";
-      arch = "x86_64";
       source = libjpegTurbo;
     }
     {
       name = "expat";
-      epoch = "0";
-      version = "2.2.5";
-      release = "11.el8";
-      arch = "x86_64";
       source = expat;
     }
     {
       name = "glibc-devel";
-      epoch = "0";
-      version = "2.28";
-      release = "225.el8_8.6";
-      arch = "x86_64";
       source = toolchain.glibc.dev;
+      rhelBuild = glibcRhelBuild;
     }
     {
       name = "libnsl";
-      epoch = "0";
-      version = "2.28";
-      release = "225.el8_8.6";
-      arch = "x86_64";
       source = toolchain.glibc.out;
+      rhelBuild = glibcRhelBuild;
     }
     {
       name = "readline";
-      epoch = "0";
-      version = "7.0";
-      release = "10.el8";
-      arch = "x86_64";
       source = readline;
     }
     {
       name = "ncurses-compat-libs";
-      epoch = "0";
-      version = "6.1";
-      release = "9.20180224.el8_8.1";
-      arch = "x86_64";
       source = bootstrapRuntime.ncurses;
     }
     {
       name = "compat-openssl10";
       epoch = "1";
-      version = "1.0.2o";
-      release = "4.el8_6";
-      arch = "x86_64";
       source = compatOpenSsl10;
     }
   ];
@@ -1360,9 +1189,10 @@ let
     libjpegTurbo
     readline
     libtirpc
+    libnsl2
     numactl
     sqlite
-    workloadUtilLinuxTools
+    utilLinux
     iproute
     libXp
     mesa
@@ -1370,98 +1200,11 @@ let
     xbitmaps
     motif
     compatOpenSsl10
-    netSnmpGet
     redhatLsbCore
-    rdmaProviderConfig
-    glibcDevelopmentFiles
   ];
-  rpmDatabaseEntries = [
-    {
-      name = "make";
-      epoch = "1";
-      version = "4.2.1";
-      release = "11.el8";
-      arch = "x86_64";
-      source = runtimeMake;
-    }
-    {
-      name = "gcc";
-      epoch = "0";
-      version = "8.5.0";
-      release = "18.el8";
-      arch = "x86_64";
-      source = rhelBuildTools;
-    }
-    {
-      name = "binutils";
-      epoch = "0";
-      version = "2.30";
-      release = "119.el8_8.2";
-      arch = "x86_64";
-      source = rhelBuildTools;
-    }
-    {
-      name = "oniguruma";
-      epoch = "0";
-      version = "6.8.2";
-      release = "2.el8";
-      arch = "x86_64";
-      source = oniguruma;
-    }
-    {
-      name = "jq";
-      epoch = "0";
-      version = "1.6";
-      release = "6.el8";
-      arch = "x86_64";
-      source = jq;
-    }
-    {
-      name = "libtirpc";
-      epoch = "0";
-      version = "1.1.4";
-      release = "8.el8";
-      arch = "x86_64";
-      source = libtirpc;
-    }
-    {
-      name = "numactl-libs";
-      epoch = "0";
-      version = "2.0.12";
-      release = "13.el8";
-      arch = "x86_64";
-      source = numactl;
-    }
-    {
-      name = "sqlite-libs";
-      epoch = "0";
-      version = "3.26.0";
-      release = "18.el8_8";
-      arch = "x86_64";
-      source = sqlite;
-    }
-    {
-      name = "util-linux";
-      epoch = "0";
-      version = "2.32.1";
-      release = "42.el8_8";
-      arch = "x86_64";
-      source = workloadUtilLinuxTools;
-    }
-    {
-      name = "iproute";
-      epoch = "0";
-      version = "5.18.0";
-      release = "1.1.el8_8";
-      arch = "x86_64";
-      source = iproute;
-    }
-  ]
-  ++ baseRpmDatabaseEntries;
 in
 {
   inherit
-    glibcDevelopmentFiles
     packages
     rhelBuildTools
     rpmDatabaseEntries

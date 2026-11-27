@@ -26,6 +26,73 @@ let
     "zerocallusedregs"
   ];
 
+  # A staged RPM-style dependency exposes its target files below $input/usr.
+  # Nix's normal build-input hooks only discover top-level include/lib
+  # directories, so make both layouts available while compiling another
+  # staged runtime package.
+  fhsInputFlags = inputs: ''
+    for fhs_input in ${pkgs.lib.escapeShellArgs inputs}; do
+      for include_directory in "$fhs_input/usr/include" "$fhs_input/include"; do
+        test ! -d "$include_directory" || \
+          CPPFLAGS="''${CPPFLAGS-} -I$include_directory"
+      done
+      for library_directory in \
+        "$fhs_input/usr/lib64" "$fhs_input/usr/lib" \
+        "$fhs_input/lib64" "$fhs_input/lib"; do
+        test ! -d "$library_directory" || \
+          LDFLAGS="''${LDFLAGS-} -L$library_directory"
+        test ! -d "$library_directory/pkgconfig" || \
+          PKG_CONFIG_PATH="$library_directory/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+      done
+      for pkgconfig_directory in "$fhs_input/usr/share/pkgconfig" "$fhs_input/share/pkgconfig"; do
+        test ! -d "$pkgconfig_directory" || \
+          PKG_CONFIG_PATH="$pkgconfig_directory''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+      done
+    done
+    export CPPFLAGS LDFLAGS PKG_CONFIG_PATH
+  '';
+
+  # Configure/make may expand @SHELL@ before the normal shebang fixup hook
+  # runs.  Restore the conventional FHS interpreter after all Nix fixups
+  # instead of retaining the current host bash.
+  restoreFhsShebangs = ''
+    if test -d "$out/usr/bin"; then
+      while IFS= read -r -d $'\0' script; do
+        substituteInPlace "$script" \
+          --replace-warn "${pkgs.runtimeShell}" /bin/sh
+      done < <(grep -I -l -r -F -Z "${pkgs.runtimeShell}" "$out/usr/bin" || true)
+    fi
+  '';
+
+  # Rewrite build-prefix references (/nix/store/<hash>-<name>[/<suffix>]) to
+  # the FHS directory holding the same files in the exported hierarchy.  The
+  # suffix only matches a whole path component.  Binary files keep their
+  # length by padding with '/', so no ELF section or archive member moves;
+  # text files receive the plain FHS path.  An unsuffixed prefix maps to
+  # /usr.  FHS_LIBDIR selects the target of a bare /lib suffix (32-bit ELF
+  # objects use /usr/lib).  Run with: perl -0777 -pi <script> <files>.
+  fhsPathRewrite = pkgs.writeText "fhs-path-rewrite.pl" ''
+    use strict;
+    use warnings;
+    my %fhs = (
+      "usr/lib64" => "/usr/lib64",
+      "lib64" => "/usr/lib64",
+      "usr/lib" => "/usr/lib",
+      "lib" => $ENV{FHS_LIBDIR} // "/usr/lib64",
+      "libexec" => "/usr/libexec",
+      "share" => "/usr/share",
+      "include" => "/usr/include",
+      "" => "/usr",
+    );
+    my $binary = /\x00/;
+    s{/nix/store/[0-9a-z]{32}-[^/\x00:\n"' ]+(?:/(usr/lib64|usr/lib|libexec|lib64|lib|share|include)(?![\w.+-]))?}{
+      my $new = $fhs{$1 // ""};
+      my $padding = length($&) - length($new);
+      die "FHS replacement is longer than build path: $&\n" if $padding < 0;
+      $binary ? $new . ("/" x $padding) : $new;
+    }ge;
+  '';
+
   mkAutotoolsRuntime =
     {
       pname,
@@ -38,22 +105,33 @@ let
       configureFlags ? [ ],
       nativeBuildInputs ? [ ],
       buildInputs ? [ ],
+      # Downstream RHEL patches applied with the default -p1.
       patches ? [ ],
+      # Repository-local build fixes; never recorded as downstream patches.
+      localPatches ? [ ],
+      appliedDownstreamPatches ? map builtins.baseNameOf patches,
       omittedDownstreamPatchCount ? 0,
+      postUnpack ? "",
       postPatch ? "",
+      postConfigure ? "",
       postInstall ? "",
       preConfigureExtra ? "",
       enableParallelBuilding ? true,
+      dontPatchELF ? false,
     }:
     toolchain.stdenv.mkDerivation {
       inherit
         pname
         version
         buildInputs
-        patches
+        postUnpack
         postPatch
+        postConfigure
         postInstall
+        enableParallelBuilding
+        dontPatchELF
         ;
+      patches = patches ++ localPatches;
       # Runtime programs must be compiled for the path at which they execute,
       # not for their transient Nix output.  Stage a conventional /usr tree
       # under $out with DESTDIR, exactly as an RPM build would do.
@@ -81,45 +159,17 @@ let
       dontUpdateAutotoolsGnuConfigScripts = true;
       # Installed RHEL scripts keep their conventional /bin/sh shebangs for
       # projection into the FHS root.  Rewriting them to the current build
-      # host bash would reintroduce glibc 2.42 through a textual reference.
+      # host bash would reintroduce the host glibc through a textual reference.
       dontPatchShebangs = true;
       hardeningDisable = oldGccHardeningDisable;
-      inherit enableParallelBuilding;
       doCheck = false;
       preConfigure = ''
-        # A staged RPM-style dependency exposes its target files below
-        # $input/usr.  Nix's normal build-input hooks only discover top-level
-        # include/lib directories, so make the conventional FHS locations
-        # available while compiling another staged runtime package.
-        for fhs_input in ${pkgs.lib.escapeShellArgs buildInputs}; do
-          if test -d "$fhs_input/usr/include"; then
-            CPPFLAGS="''${CPPFLAGS-} -I$fhs_input/usr/include"
-          fi
-          if test -d "$fhs_input/include"; then
-            CPPFLAGS="''${CPPFLAGS-} -I$fhs_input/include"
-          fi
-          for library_directory in "$fhs_input/usr/lib64" "$fhs_input/usr/lib"; do
-            test ! -d "$library_directory" || \
-              LDFLAGS="''${LDFLAGS-} -L$library_directory"
-            test ! -d "$library_directory/pkgconfig" || \
-              PKG_CONFIG_PATH="$library_directory/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          done
-          test ! -d "$fhs_input/usr/share/pkgconfig" || \
-            PKG_CONFIG_PATH="$fhs_input/usr/share/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          for library_directory in "$fhs_input/lib64" "$fhs_input/lib"; do
-            test ! -d "$library_directory" || \
-              LDFLAGS="''${LDFLAGS-} -L$library_directory"
-            test ! -d "$library_directory/pkgconfig" || \
-              PKG_CONFIG_PATH="$library_directory/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          done
-          test ! -d "$fhs_input/share/pkgconfig" || \
-            PKG_CONFIG_PATH="$fhs_input/share/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-        done
+        ${fhsInputFlags buildInputs}
         for fhs_native_input in ${pkgs.lib.escapeShellArgs nativeBuildInputs}; do
           test ! -d "$fhs_native_input/usr/bin" || \
             PATH="$fhs_native_input/usr/bin:$PATH"
         done
-        export CPPFLAGS LDFLAGS PKG_CONFIG_PATH PATH
+        export PATH
         ${preConfigureExtra}
       '';
       installPhase = ''
@@ -128,22 +178,36 @@ let
         export FHS_PREFIX="$out/usr"
         runHook postInstall
       '';
-      postFixup = ''
-        # Configure/make may expand @SHELL@ before the normal shebang fixup
-        # hook runs.  Restore the conventional FHS interpreter after all
-        # Nix fixups instead of retaining the current host bash.
-        if test -d "$out/usr/bin"; then
-          while IFS= read -r script; do
-            substituteInPlace "$script" \
-              --replace-warn "${pkgs.runtimeShell}" /bin/sh
-          done < <(grep -I -l -r -F "${pkgs.runtimeShell}" "$out/usr/bin" || true)
-        fi
-      '';
+      postFixup = restoreFhsShebangs;
       passthru = {
-        appliedDownstreamPatches = map builtins.baseNameOf patches;
-        inherit omittedDownstreamPatchCount;
+        inherit appliedDownstreamPatches omittedDownstreamPatchCount;
         rhelBuild = version;
+        sourceRpm = srpm;
       };
+    };
+
+  # Derive a TSV package-database entry from a package's RHEL build string.
+  mkRpmEntry =
+    {
+      name,
+      source,
+      rhelBuild ? source.rhelBuild,
+      epoch ? "0",
+      arch ? "x86_64",
+    }:
+    let
+      parts = builtins.match "([^-]+)-(.+)" rhelBuild;
+    in
+    assert pkgs.lib.assertMsg (parts != null) "invalid RHEL build ${rhelBuild} for ${name}";
+    {
+      inherit
+        name
+        source
+        epoch
+        arch
+        ;
+      version = builtins.elemAt parts 0;
+      release = builtins.elemAt parts 1;
     };
 
   gzipCompatibilityPatch = srpmFiles {
@@ -151,7 +215,7 @@ let
     version = "1.9-13.el8_5";
     repository = "BaseOS";
     srpm = "gzip-1.9-13.el8_5.src.rpm";
-    hash = "sha256:6da50403fa527ccadd78096fcd1ab7d992a5d51bbb199344c00e86e21f9cb5d0";
+    hash = "sha256-baUEA/pSfMrdeAlvzRq32ZKl1Ru7GZNEwA6G4h+ctdA=";
     files = [ "gnulib.patch" ];
   };
   findutilsCompatibilityPatches = srpmFiles {
@@ -159,7 +223,7 @@ let
     version = "4.6.0-20.el8_8.1";
     repository = "BaseOS";
     srpm = "findutils-4.6.0-20.el8_8.1.src.rpm";
-    hash = "sha256:0b362c88443f741514028b9e11ab687d15f1f5440dee6f8ab2efdf332b1cc41f";
+    hash = "sha256-CzYsiEQ/dBUUAoueEatofRXx9UQN7m+Ksu/fMyscxB8=";
     files = [
       "findutils-4.6.0-gnulib-fflush.patch"
       "findutils-4.6.0-gnulib-makedev.patch"
@@ -224,15 +288,6 @@ let
       "libpng12-pngconf.patch"
     ];
   };
-  networkManagerConfigServerSource = srpmFiles {
-    pname = "networkmanager-config-server-source";
-    version = "1.40.16-4.el8_8";
-    repository = "BaseOS";
-    srpm = "NetworkManager-1.40.16-4.el8_8.src.rpm";
-    hash = "sha256-m/DJAYc1vFEnh+iMdCRO9/LkWoUbfHatFKL7Ph6YAsA=";
-    files = [ "00-server.conf" ];
-  };
-
   bash = mkAutotoolsRuntime {
     pname = "bash-rhel8-runtime";
     version = "4.4.20-4.el8_6";
@@ -261,7 +316,7 @@ let
     pname = "coreutils-rhel8-runtime";
     version = "8.30-15.el8";
     srpm = "coreutils-8.30-15.el8.src.rpm";
-    hash = "sha256:044031f8a51abb6adfcbe474b444bb885073ef3e8d05ab6184db868e41823cb2";
+    hash = "sha256-BEAx+KUau2rfy+R0tES7iFBz7z6NBathhNuGjkGCPLI=";
     archive = "coreutils-8.30.tar.xz";
     configureFlags = [
       "--disable-nls"
@@ -302,9 +357,10 @@ let
     dontConfigure = true;
     dontPatchShebangs = true;
     hardeningDisable = oldGccHardeningDisable;
+    enableParallelBuilding = true;
     buildPhase = ''
       runHook preBuild
-      ${toolchain.make}/bin/make CC="$CC" hostname
+      ${toolchain.make}/bin/make -j"$NIX_BUILD_CORES" CC="$CC" hostname
       runHook postBuild
     '';
     installPhase = ''
@@ -334,9 +390,10 @@ let
     dontConfigure = true;
     dontPatchShebangs = true;
     hardeningDisable = oldGccHardeningDisable;
+    enableParallelBuilding = true;
     buildPhase = ''
       runHook preBuild
-      ${toolchain.make}/bin/make -C src/xxd CC="$CC"
+      ${toolchain.make}/bin/make -j"$NIX_BUILD_CORES" -C src/xxd CC="$CC"
       runHook postBuild
     '';
     installPhase = ''
@@ -421,9 +478,10 @@ let
     dontConfigure = true;
     dontPatchShebangs = true;
     hardeningDisable = oldGccHardeningDisable;
+    enableParallelBuilding = true;
     buildPhase = ''
       runHook preBuild
-      ${toolchain.make}/bin/make \
+      ${toolchain.make}/bin/make -j"$NIX_BUILD_CORES" \
         CC="$CC" \
         CFLAGS="-O2 -I${libcap}/usr/include -I${openssl}/usr/include" \
         LDFLAGS="-L${libcap}/usr/lib64 -L${openssl}/usr/lib64" \
@@ -453,7 +511,7 @@ let
       version = "4.93.2-1.el8";
       repository = "BaseOS";
       srpm = "lsof-4.93.2-1.el8.src.rpm";
-      hash = "sha256:2af8a9210d986659b57b6892c79ebe137ca853b3243f941de0a9a345cd480f27";
+      hash = "sha256-KvipIQ2YZlm1e2iSx56+E3yoU7MkP5Qd4KmjRc1IDyc=";
       archive = "lsof-4.93.2-rh.tar.xz";
     };
     nativeBuildInputs = [
@@ -559,6 +617,11 @@ let
       DESTDIR="$out" ninja -C build install
       test -x "$out/usr/sbin/ibhosts"
       test -x "$out/usr/sbin/iblinkinfo"
+      # Keep the provider list CMake generated for the drivers built here.
+      # The rootfs projects /usr/etc into /etc, where libibverbs reads it.
+      mkdir -p "$out/usr/etc"
+      mv "$out/etc/libibverbs.d" "$out/usr/etc/libibverbs.d"
+      test -n "$(find "$out/usr/etc/libibverbs.d" -name '*.driver' -print -quit)"
       rm -rf "$out/etc" "$out/usr/include" "$out/usr/lib/systemd" \
         "$out/usr/lib/udev" "$out/usr/share"
       find "$out/usr/lib64" -type f \( -name '*.a' -o -name '*.la' \) -delete
@@ -626,12 +689,11 @@ let
       "--without-selinux"
     ];
     postInstall = ''
+      find "$FHS_PREFIX/bin" -mindepth 1 -maxdepth 1 \
+        ! -name snmpwalk ! -name snmpget -exec rm -rf {} +
       test -x "$FHS_PREFIX/bin/snmpwalk"
-      install -m755 "$FHS_PREFIX/bin/snmpwalk" "$TMPDIR/snmpwalk"
-      rm -rf "$FHS_PREFIX/bin" "$FHS_PREFIX/sbin" "$FHS_PREFIX/include" \
-        "$FHS_PREFIX/share"
-      mkdir -p "$FHS_PREFIX/bin"
-      install -m755 "$TMPDIR/snmpwalk" "$FHS_PREFIX/bin/snmpwalk"
+      test -x "$FHS_PREFIX/bin/snmpget"
+      rm -rf "$FHS_PREFIX/sbin" "$FHS_PREFIX/include" "$FHS_PREFIX/share"
       find "$FHS_PREFIX/lib64" -mindepth 1 -maxdepth 1 \
         ! -name 'libnetsnmp.so.35*' -exec rm -rf {} +
     '';
@@ -987,20 +1049,6 @@ let
     omittedDownstreamPatchCount = 2;
   };
 
-  # The RHEL config-server subpackage contains only this policy file.  Carry
-  # that exact immutable source payload; NetworkManager itself remains a host
-  # concern and is not installed into the workload root.
-  networkManagerConfigServer =
-    pkgs.runCommand "NetworkManager-config-server-1.40.16-4.el8_8"
-      {
-        passthru.rhelBuild = "1:1.40.16-4.el8_8";
-      }
-      ''
-        install -Dm444 \
-          ${networkManagerConfigServerSource}/00-server.conf \
-          "$out/usr/lib/NetworkManager/conf.d/00-server.conf"
-      '';
-
   bzip2 = toolchain.stdenv.mkDerivation {
     pname = "bzip2-rhel8-runtime";
     version = "1.0.6-26.el8";
@@ -1092,7 +1140,7 @@ let
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
-      export CC=gcc
+      export CC="$CC"
       export CCFLAGS="$CFLAGS $LDFLAGS -fno-strict-aliasing -Wno-unknown-pragmas -Wno-missing-braces -Wno-unused-result -Wno-return-type -Wno-int-to-pointer-cast -Wno-parentheses -Wno-unused -Wno-unused-but-set-variable -Wno-cpp -P"
       ./bin/package
       ./bin/package make mamake || true
@@ -1240,14 +1288,7 @@ let
         DESTDIR="$out"
       runHook postInstall
     '';
-    postFixup = ''
-      if test -d "$out/usr/bin"; then
-        while IFS= read -r script; do
-          substituteInPlace "$script" \
-            --replace-warn "${pkgs.runtimeShell}" /bin/sh
-        done < <(grep -I -l -r -F "${pkgs.runtimeShell}" "$out/usr/bin" || true)
-      fi
-    '';
+    postFixup = restoreFhsShebangs;
     passthru = {
       appliedDownstreamPatches = [ ];
       omittedDownstreamPatchCount = 9;
@@ -1326,7 +1367,7 @@ let
     pname = "findutils-rhel8-runtime";
     version = "4.6.0-20.el8_8.1";
     srpm = "findutils-4.6.0-20.el8_8.1.src.rpm";
-    hash = "sha256:0b362c88443f741514028b9e11ab687d15f1f5440dee6f8ab2efdf332b1cc41f";
+    hash = "sha256-CzYsiEQ/dBUUAoueEatofRXx9UQN7m+Ksu/fMyscxB8=";
     archive = "findutils-4.6.0.tar.gz";
     configureFlags = [ "--disable-nls" ];
     # Both retained patches are build-compatibility fixes required by glibc
@@ -1351,7 +1392,7 @@ let
     pname = "gawk-rhel8-runtime";
     version = "4.2.1-4.el8";
     srpm = "gawk-4.2.1-4.el8.src.rpm";
-    hash = "sha256:619d809ce5e24a8ebec91e49ea33294259e8bd6f1396a35a1aca1ed6d7cfe292";
+    hash = "sha256-YZ2AnOXiSo6+yR5J6jMpQlnovW8TlqNaGsoe1tfP4pI=";
     archive = "gawk-4.2.1.tar.xz";
     configureFlags = [ "--disable-nls" ];
     buildInputs = [
@@ -1364,7 +1405,7 @@ let
     pname = "grep-rhel8-runtime";
     version = "3.1-6.el8";
     srpm = "grep-3.1-6.el8.src.rpm";
-    hash = "sha256:fee6349b383deea317d0cc6039e44861cc4508fe8fbbdc47055c2f0e552c5bf1";
+    hash = "sha256-/uY0mzg97qMX0MxgOeRIYcxFCP6Pu9xHBVwvDlUsW/E=";
     archive = "grep-3.1.tar.xz";
     configureFlags = [
       "--disable-nls"
@@ -1376,7 +1417,7 @@ let
     pname = "gzip-rhel8-runtime";
     version = "1.9-13.el8_5";
     srpm = "gzip-1.9-13.el8_5.src.rpm";
-    hash = "sha256:6da50403fa527ccadd78096fcd1ab7d992a5d51bbb199344c00e86e21f9cb5d0";
+    hash = "sha256-baUEA/pSfMrdeAlvzRq32ZKl1Ru7GZNEwA6G4h+ctdA=";
     archive = "gzip-1.9.tar.xz";
     # This is the 189-line upstream gnulib compatibility fix for glibc 2.28
     # (_IO_EOF_SEEN/_IO_IN_BACKUP), not a security patch.  The remaining ten
@@ -1392,7 +1433,7 @@ let
     pname = "sed-rhel8-runtime";
     version = "4.5-5.el8";
     srpm = "sed-4.5-5.el8.src.rpm";
-    hash = "sha256:5c7458b544d56129c459f70e6a4cb34afe94883f9fe546a10520c60036a6464a";
+    hash = "sha256-XHRYtUTVYSnEWfcOakyzSv6UiD+f5UahBSDGADamRko=";
     archive = "sed-4.5.tar.xz";
     configureFlags = [ "--disable-nls" ];
   };
@@ -1401,7 +1442,7 @@ let
     pname = "tar-rhel8-runtime";
     version = "1.30-9.el8";
     srpm = "tar-1.30-9.el8.src.rpm";
-    hash = "sha256:fa06d14fffca206312563e47654a4aa5d0942074c74b3beb5ff8209e82d0682d";
+    hash = "sha256-+gbRT//KIGMSVj5HZUpKpdCUIHTHSzvrX/ggnoLQaC0=";
     archive = "tar-1.30.tar.xz";
     configureFlags = [ "--disable-nls" ];
   };
@@ -1410,7 +1451,7 @@ let
     pname = "xz-rhel8-runtime";
     version = "5.2.4-4.el8_6";
     srpm = "xz-5.2.4-4.el8_6.src.rpm";
-    hash = "sha256:8a89e61eaef9ff4b2d20e1ba64da06035533ee6983da4b108180bf2f38734efa";
+    hash = "sha256-ionmHq75/0stIOG6ZNoGA1Uz7mmD2ksQgYC/LzhzTvo=";
     archive = "xz-5.2.4.tar.xz";
     configureFlags = [
       "--disable-nls"
@@ -1612,9 +1653,9 @@ let
       "--with-sysroot=${gccToolset9Sysroot}"
       "--with-build-sysroot=${gccToolset9Sysroot}"
       "--with-native-system-header-dir=/usr/include"
-      "--with-gmp=${toolchain.gmp}/usr"
-      "--with-mpfr=${toolchain.mpfr}/usr"
-      "--with-mpc=${toolchain.libmpc}/usr"
+      "--with-gmp=${toolchain.gmp}"
+      "--with-mpfr=${toolchain.mpfr}"
+      "--with-mpc=${toolchain.libmpc}"
       "--without-isl"
     ];
     enableParallelBuilding = true;
@@ -1701,7 +1742,7 @@ let
     pname = "file-rhel8-runtime";
     version = "5.33-24.el8";
     srpm = "file-5.33-24.el8.src.rpm";
-    hash = "sha256:21f0990b2c4574423d198e216080e8d041137c43a53574e56f5f7198f371a5e1";
+    hash = "sha256-IfCZCyxFdEI9GY4hYIDo0EETfEOlNXTlb19xmPNxpeE=";
     archive = "file-5.33.tar.gz";
     buildInputs = [ toolchain.zlib ];
   };
@@ -1798,67 +1839,42 @@ let
     };
   };
 
-  rpmDatabaseEntries = [
-    {
-      name = "glibc";
-      epoch = "0";
-      version = "2.28";
-      release = "225.el8_8.6";
-      arch = "x86_64";
-      source = toolchain.glibc.out;
-    }
-    {
-      name = "elfutils-libelf";
-      epoch = "0";
-      version = "0.188";
-      release = "3.el8";
-      arch = "x86_64";
-      source = elfutilsLibelf;
-    }
-    {
-      name = "ksh";
-      epoch = "0";
-      version = "20120801";
-      release = "257.el8";
-      arch = "x86_64";
-      source = ksh;
-    }
-    {
-      name = "libpng12";
-      epoch = "0";
-      version = "1.2.57";
-      release = "5.el8";
-      arch = "x86_64";
-      source = libpng12;
-    }
-    {
-      name = "NetworkManager-config-server";
-      epoch = "1";
-      version = "1.40.16";
-      release = "4.el8_8";
-      arch = "noarch";
-      source = networkManagerConfigServer;
-    }
-    {
-      name = "xterm";
-      epoch = "0";
-      version = "331";
-      release = "1.el8_3.2";
-      arch = "x86_64";
-      source = xterm;
-    }
-  ]
-  ++ pkgs.lib.optionals (i686 != null) [
-    {
-      name = "glibc";
-      epoch = "0";
-      version = "2.28";
-      release = "225.el8_8.6";
-      arch = "i686";
-      source = i686.glibc.out;
-    }
-  ]
-  ++ extraRpmDatabaseEntries;
+  glibcRhelBuild = "2.28-225.el8_8.6";
+  rpmDatabaseEntries =
+    map mkRpmEntry (
+      [
+        {
+          name = "glibc";
+          source = toolchain.glibc.out;
+          rhelBuild = glibcRhelBuild;
+        }
+        {
+          name = "elfutils-libelf";
+          source = elfutilsLibelf;
+        }
+        {
+          name = "ksh";
+          source = ksh;
+        }
+        {
+          name = "libpng12";
+          source = libpng12;
+        }
+        {
+          name = "xterm";
+          source = xterm;
+        }
+      ]
+      ++ pkgs.lib.optionals (i686 != null) [
+        {
+          name = "glibc";
+          source = i686.glibc.out;
+          rhelBuild = glibcRhelBuild;
+          arch = "i686";
+        }
+      ]
+    )
+    ++ extraRpmDatabaseEntries;
   rpmDatabase = pkgs.writeText "rhel8-source-built-packages.tsv" (
     pkgs.lib.concatMapStringsSep "\n" (
       entry: "${entry.name}\t${entry.epoch}\t${entry.version}\t${entry.release}\t${entry.arch}"
@@ -1903,7 +1919,6 @@ let
     libpcap
     libxcrypt
     lsof
-    networkManagerConfigServer
     ncurses
     netSnmp
     openssl
@@ -1939,7 +1954,6 @@ let
       {
         nativeBuildInputs = [
           pkgs.binutils
-          pkgs.nukeReferences
           pkgs.patchelf
           pkgs.perl
         ];
@@ -1986,38 +2000,83 @@ let
         ${pkgs.lib.optionalString (i686 != null) ''
           cp -aL ${i686.libraries}/lib/. "$out/usr/lib/"
         ''}
-
-        # Nix's build-time stdenv records store interpreters and RUNPATHs.  Every
-        # target library is now present in the standard FHS directories, so make
-        # those ELF contracts conventional before the hierarchy is exported.
         chmod -R u+w "$out/usr"
+
+        # Development metadata is neither required by installers nor useful in a
+        # workload image.  Removing it also eliminates linker scripts and libtool
+        # files whose build-time paths intentionally refer to the Nix toolchain.
+        rm -rf \
+          "$out/usr/include" \
+          "$out/usr/lib/pkgconfig" \
+          "$out/usr/lib64/pkgconfig" \
+          "$out/usr/share/aclocal" \
+          "$out/usr/share/doc" \
+          "$out/usr/share/info" \
+          "$out/usr/share/man"
+        find "$out/usr/lib" "$out/usr/lib64" \
+          -type f \( -name '*.a' -o -name '*.la' -o -name '*.o' \) -delete
+        # Unversioned non-ELF .so files are development linker scripts.  They are
+        # never loaded by DT_NEEDED and may retain the build sysroot prefix.
+        while IFS= read -r -d $'\0' linker_script; do
+          if ! readelf -h "$linker_script" >/dev/null 2>&1; then
+            rm -f "$linker_script"
+          fi
+        done < <(find "$out/usr/lib" "$out/usr/lib64" -type f -name '*.so' -print0)
+
+        # Normalize every ELF object in one pass.  Nix's build-time stdenv
+        # records store interpreters and RUNPATHs; every target library is now
+        # present in the standard FHS directories, so make those ELF contracts
+        # conventional.  Fail at rootfs construction rather than at workload
+        # time when a source-built program lacks one of its shared-library
+        # inputs.  Then remove build-only DWARF and rewrite any remaining
+        # fixed-width build prefix to its exported FHS directory.
+        missing_needed=0
         while IFS= read -r -d $'\0' object; do
-          if ! readelf -h "$object" >/dev/null 2>&1; then
-            continue
+          elf_class=$(readelf -h "$object" 2>/dev/null | sed -n 's/^ *Class: *//p' || true)
+          case "$elf_class" in
+            ELF64) fhs_libdir=/usr/lib64 ;;
+            ELF32) fhs_libdir=/usr/lib ;;
+            "") continue ;;
+            *)
+              echo "unsupported ELF class $elf_class for ''${object#$out}" >&2
+              exit 1
+              ;;
+          esac
+          if patchelf --print-rpath "$object" >/dev/null 2>&1; then
+            interpreter=$(patchelf --print-interpreter "$object" 2>/dev/null || true)
+            if [[ -n "$interpreter" ]]; then
+              case "$(basename "$interpreter")" in
+                ld-linux.so.2) target_interpreter=/lib/ld-linux.so.2 ;;
+                ld-linux-x86-64.so.2|ld-*.so) target_interpreter=/lib64/ld-linux-x86-64.so.2 ;;
+                *)
+                  echo "unsupported ELF interpreter $interpreter in $object" >&2
+                  exit 1
+                  ;;
+              esac
+              patchelf --set-interpreter "$target_interpreter" "$object"
+            fi
+            # glibc gconv modules deliberately resolve their small helper DSOs
+            # from the same FHS directory.  Preserve that relocatable contract,
+            # while removing every absolute or package-specific build path.
+            runtime_path=$(patchelf --print-rpath "$object")
+            if [[ -n "$runtime_path" && "$runtime_path" != '$ORIGIN' ]]; then
+              patchelf --remove-rpath "$object"
+              runtime_path=
+            fi
+            while IFS= read -r needed; do
+              test -z "$needed" && continue
+              if [[ ! -e "$out$fhs_libdir/$needed" \
+                && !( "$runtime_path" == '$ORIGIN' \
+                  && -e "$(dirname "$object")/$needed" ) ]]; then
+                echo "missing DT_NEEDED $needed for ''${object#$out}" >&2
+                missing_needed=1
+              fi
+            done < <(patchelf --print-needed "$object" 2>/dev/null || true)
           fi
-          if ! patchelf --print-rpath "$object" >/dev/null 2>&1; then
-            continue
-          fi
-          interpreter=$(patchelf --print-interpreter "$object" 2>/dev/null || true)
-          if [[ -n "$interpreter" ]]; then
-            case "$(basename "$interpreter")" in
-              ld-linux.so.2) target_interpreter=/lib/ld-linux.so.2 ;;
-              ld-linux-x86-64.so.2|ld-*.so) target_interpreter=/lib64/ld-linux-x86-64.so.2 ;;
-              *)
-                echo "unsupported ELF interpreter $interpreter in $object" >&2
-                exit 1
-                ;;
-            esac
-            patchelf --set-interpreter "$target_interpreter" "$object"
-          fi
-          runtime_path=$(patchelf --print-rpath "$object")
-          # glibc gconv modules deliberately resolve their small helper DSOs from
-          # the same FHS directory.  Preserve that relocatable contract, while
-          # removing every absolute or otherwise package-specific build path.
-          if [[ -n "$runtime_path" && "$runtime_path" != '$ORIGIN' ]]; then
-            patchelf --remove-rpath "$object"
-          fi
+          strip --strip-debug "$object"
+          FHS_LIBDIR="$fhs_libdir" perl -0777 -pi ${fhsPathRewrite} "$object"
         done < <(find "$out/usr" -type f -print0)
+        test "$missing_needed" = 0
 
         # glibc generates these diagnostic scripts with its Nix build prefix.
         # They are not ELF, so patchelf cannot normalize them and blindly
@@ -2092,10 +2151,14 @@ let
               | grep -F "$soname (libc6) => /lib/$soname" >/dev/null
           ''}
         done
-        # The runtime promises the GLIBCXX_3.4.26 symbol version.  Keep this
-        # as a construction-time ABI contract so a future base-GCC fallback or
-        # Toolset regression cannot produce a rootfs that only fails at launch.
+        # The runtime promises the GLIBCXX_3.4.26 symbol version for both ABIs.
+        # Keep this as a construction-time ABI contract so a future base-GCC
+        # fallback or Toolset regression cannot produce a rootfs that only
+        # fails at launch.
         grep -a -F 'GLIBCXX_3.4.26' "$out/usr/lib64/libstdc++.so.6" >/dev/null
+        ${pkgs.lib.optionalString (i686 != null) ''
+          grep -a -F 'GLIBCXX_3.4.26' "$out/usr/lib/libstdc++.so.6" >/dev/null
+        ''}
         ln -s /proc/mounts "$out/etc/mtab"
 
         # Supply fallback files for configurations absent from the surrounding
@@ -2121,109 +2184,15 @@ let
           > "$out/etc/redhat-release"
         ln -s redhat-release "$out/etc/system-release"
 
-        # Development metadata is neither required by installers nor useful in a
-        # workload image.  Removing it also eliminates linker scripts and libtool
-        # files whose build-time paths intentionally refer to the Nix toolchain.
-        rm -rf \
-          "$out/usr/include" \
-          "$out/usr/lib/pkgconfig" \
-          "$out/usr/lib64/pkgconfig" \
-          "$out/usr/share/aclocal" \
-          "$out/usr/share/doc" \
-          "$out/usr/share/info" \
-          "$out/usr/share/man"
-        find "$out/usr/lib" "$out/usr/lib64" \
-          -type f \( -name '*.a' -o -name '*.la' -o -name '*.o' \) -delete
-        # Unversioned non-ELF .so files are development linker scripts.  They are
-        # never loaded by DT_NEEDED and may retain the build sysroot prefix.
-        while IFS= read -r -d $'\0' linker_script; do
-          if ! readelf -h "$linker_script" >/dev/null 2>&1; then
-            rm -f "$linker_script"
-          fi
-        done < <(find "$out/usr/lib" "$out/usr/lib64" -type f -name '*.so' -print0)
-
-        # Fail at rootfs construction rather than at workload time when a source-
-        # built program forgot one of its shared-library inputs.  Runtime lookup is
-        # intentionally limited to conventional FHS directories.
-        missing_needed=0
-        while IFS= read -r -d $'\0' object; do
-          if ! readelf -h "$object" >/dev/null 2>&1; then
-            continue
-          fi
-          elf_class=$(readelf -h "$object" | sed -n 's/^ *Class: *//p')
-          case "$elf_class" in
-            ELF64) runtime_library_directory="$out/usr/lib64" ;;
-            ELF32) runtime_library_directory="$out/usr/lib" ;;
-            *)
-              echo "unsupported ELF class $elf_class for ''${object#$out}" >&2
-              exit 1
-              ;;
-          esac
-          while IFS= read -r needed; do
-            test -z "$needed" && continue
-            object_runtime_path=$(patchelf --print-rpath "$object" 2>/dev/null || true)
-            if [[ ! -e "$runtime_library_directory/$needed" \
-              && !( "$object_runtime_path" == '$ORIGIN' \
-                && -e "$(dirname "$object")/$needed" ) ]]; then
-              echo "missing DT_NEEDED $needed for ''${object#$out}" >&2
-              missing_needed=1
-            fi
-          done < <(patchelf --print-needed "$object" 2>/dev/null || true)
-        done < <(find "$out/usr" -type f -print0)
-        test "$missing_needed" = 0
-
         # All paths with runtime semantics have now been normalized to the FHS.
-        # Remove build-only DWARF and rewrite any remaining fixed-width ELF
-        # build prefixes to their exported FHS directory.  Padding with '/'
-        # preserves every section offset while still resolving to the same FHS
-        # path.  nuke-refs then clears bare hashes that do not form a path.
         # Neither an ELF nor any other file may retain the /nix/store spelling.
-        invalid_non_elf_reference=0
-        while IFS= read -r -d $'\0' file; do
-          if readelf -h "$file" >/dev/null 2>&1; then
-            strip --strip-debug "$file"
-            elf_class=$(readelf -h "$file" | sed -n 's/^ *Class: *//p')
-            case "$elf_class" in
-              ELF64) fhs_libdir=/usr/lib64 ;;
-              ELF32) fhs_libdir=/usr/lib ;;
-              *)
-                echo "unsupported ELF class $elf_class for ''${file#$out}" >&2
-                exit 1
-                ;;
-            esac
-            FHS_LIBDIR="$fhs_libdir" perl -0pi -e '
-              use strict;
-              use warnings;
-
-              sub padded_fhs_path {
-                my ($old, $suffix) = @_;
-                my $new =
-                  $suffix eq "usr/lib64" || $suffix eq "lib64" ? "/usr/lib64" :
-                  $suffix eq "usr/lib" ? "/usr/lib" :
-                  $suffix eq "lib" ? $ENV{"FHS_LIBDIR"} :
-                  $suffix eq "libexec" ? "/usr/libexec" :
-                  $suffix eq "share" ? "/usr/share" :
-                  $suffix eq "include" ? "/usr/include" :
-                  die "unhandled store-path suffix: $suffix";
-                die "FHS replacement is longer than build path"
-                  if length($new) > length($old);
-                return $new . ("/" x (length($old) - length($new)));
-              }
-
-              s{(/nix/store/[0-9a-z]{32}-[^/\x00:\n]+)/(usr/lib64|lib64|usr/lib|lib|libexec|share|include)}
-               {padded_fhs_path($&, $2)}gex;
-            ' "$file"
-            nuke-refs "$file"
-            if grep -a -F -q /nix/store/ "$file"; then
-              echo "ELF build path was not converted to FHS: ''${file#$out}" >&2
-              exit 1
-            fi
-          elif grep -a -F -q /nix/store/ "$file"; then
-            echo "non-ELF runtime path was not converted to FHS: ''${file#$out}" >&2
-            invalid_non_elf_reference=1
-          fi
-        done < <(find "$out" -type f -print0)
-        test "$invalid_non_elf_reference" = 0
+        if grep -r -a -F -l /nix/store/ "$out" >"$TMPDIR/store-path-audit" \
+          || find "$out" -lname '/nix/store/*' | grep -q .; then
+          echo "runtime files retain build paths:" >&2
+          head -n 20 "$TMPDIR/store-path-audit" >&2
+          find "$out" -lname '/nix/store/*' >&2
+          exit 1
+        fi
 
         # Exercise Regina's actual addon loading contract after all FHS path
         # and reference normalization.  This catches missing direct DT_NEEDED
@@ -2294,7 +2263,9 @@ in
     libXt
     libxcb
     libpcap
+    libpng12
     libxcrypt
+    lsof
     ncurses
     netSnmp
     openssl
@@ -2311,6 +2282,13 @@ in
     xterm
     xxd
     xz
+    fhsInputFlags
+    fhsPathRewrite
+    glibcRhelBuild
+    mkAutotoolsRuntime
+    mkRpmEntry
+    oldGccHardeningDisable
+    restoreFhsShebangs
     ;
   i686Libraries = if i686 == null then null else i686.libraries;
 }
