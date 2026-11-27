@@ -27,7 +27,7 @@
 - Normalize build paths with the shared `fhsPathRewrite` and keep the
   `/nix/store/` audits reachable. Do not hide store paths by rewriting their
   hashes.
-- Format Nix files with `nixfmt` and keep `statix` and `deadnix` clean. Run `nix flake check` for launcher behavior,
-  compilation inside the runtime, and 32-bit execution. The launcher check uses
-  a small fixture; the runtime check builds the complete environment. Evaluation
-  alone does not validate the compiler or libraries.
+- Format Nix files with `nixfmt` and keep `statix` and `deadnix` clean. Run `nix flake check` for launcher behavior
+  and unmodified upstream RHEL 8 64-bit, 32-bit, and X11/OpenGL binary execution.
+  The launcher check uses a small fixture; the runtime check exercises the complete
+  environment against unpatched binary RPMs. Evaluation alone does not validate ABI compatibility.
