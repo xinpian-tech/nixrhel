@@ -20,7 +20,6 @@ let
   # Interpolate path literals so they are copied to the store and keep their
   # string context; plain toString would leave them unavailable in Nix builds.
   coercePath = x: if builtins.isPath x then "${x}" else toString x;
-  readlink = "${pkgs.coreutils}/bin/readlink";
   softwarePaths = [
     "/usr"
     "/bin"
@@ -42,7 +41,8 @@ let
     "/etc/ssl/certs/ca-bundle.crt"
     "/etc/ssl/certs/ca-certificates.crt"
   ];
-  mountTargets = map (mount: mount.target) mounts;
+  sortedMounts = lib.sort (a: b: depth a.target < depth b.target) mounts;
+  mountTargets = map (mount: mount.target) sortedMounts;
   unameDirectories = lib.optionals (kernelRelease != null) [
     "/usr/bin"
     "/bin"
@@ -83,134 +83,58 @@ let
       "/sbin"
     ]
   );
-  renderMount =
-    mount:
-    let
-      source =
-        if mount ? source then
-          lib.escapeShellArg (coercePath mount.source)
-        else
-          ''"''${${mount.sourceEnv}:?Set ${mount.sourceEnv} to the mount source}"'';
-      operation = if mount.readOnly or false then "--ro-bind" else "--dev-bind";
-    in
-    "bwrap_args+=(${operation} ${source} ${lib.escapeShellArg mount.target})";
-  renderUname =
-    directory:
-    if lib.elem directory directories then
-      # The recreated directory above omits uname, so bind a new file there.
-      "bwrap_args+=(--ro-bind ${uname}/bin/uname ${lib.escapeShellArg "${directory}/uname"})"
-    else
-      "replace_uname ${lib.escapeShellArg directory}";
-  entry = pkgs.writeShellApplication {
-    name = "${name}-entry";
-    # Consumer sourceEnv variables come from the caller's environment, and
-    # consumer arguments are intentionally single-quoted literals.
-    excludeShellChecks = [
-      "SC2016"
-      "SC2154"
-    ];
-    text = ''
-      shopt -s nullglob dotglob
-
-      declare -A replaced=(${
-        lib.concatMapStringsSep " " (path: "[${lib.escapeShellArg path}]=1") replacedPaths
-      })
-      bwrap_args=(--tmpfs /)
-      bind_entry() {
-        if [[ -L "$1" ]]; then
-          bwrap_args+=(--symlink "$(${readlink} "$1")" "$2")
-        elif [[ "$1" == "${runtimeRootfs}"/* ]]; then
-          bwrap_args+=(--ro-bind "$1" "$2")
-        else
-          bwrap_args+=(--dev-bind "$1" "$2")
-        fi
-      }
-      for directory in ${lib.escapeShellArgs directories}; do
-        [[ "$directory" == / ]] || bwrap_args+=(--dir "$directory")
-        # In /etc, host configuration wins unless explicitly replaced below.
-        # Software directories always come from the selected runtime.
-        sources=("$directory" "${runtimeRootfs}$directory")
-        case "$directory" in
-          /usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*)
-            sources=("${runtimeRootfs}$directory") ;;
-        esac
-        for source_directory in "''${sources[@]}"; do
-          for source in "$source_directory"/*; do
-            target="''${directory%/}/''${source##*/}"
-            [[ -z "''${replaced[$target]:-}" ]] || continue
-            if [[ "''${#sources[@]}" == 2 && "$source_directory" != "$directory" \
-                  && ( -e "$target" || -L "$target" ) ]]; then
-              continue
-            fi
-            bind_entry "$source" "$target"
-          done
-        done
-      done
-      # Whole directories keep runtime symlinks such as /bin -> usr/bin.
-      for target in ${lib.escapeShellArgs (lib.subtractLists directories softwarePaths)}; do
-        [[ -e "${runtimeRootfs}$target" || -L "${runtimeRootfs}$target" ]] || continue
-        bind_entry "${runtimeRootfs}$target" "$target"
-      done
-      for target in ${lib.escapeShellArgs runtimeConfig}; do
-        [[ -e "${runtimeRootfs}$target" ]] || continue
-        bwrap_args+=(--ro-bind "${runtimeRootfs}$target" "$target")
-      done
-      ${lib.optionalString (kernelRelease != null) ''
-        replace_uname() {
-          local directory=$1 source="${runtimeRootfs}$1" entry
-          [[ -e "$source" || -L "$source" ]] || return 0
-          if [[ -L "$source" ]]; then
-            # A merged /bin resolves to /usr/bin, which is replaced separately.
-            if [[ "$directory" == /bin ]]; then
-              case "$(${readlink} "$source")" in
-                usr/bin|/usr/bin) return 0 ;;
-              esac
-            fi
-            printf '%s\n' "${name}: cannot replace uname below symlinked $directory" >&2
-            exit 1
-          fi
-          # Binding over a regular file overrides it without following links.
-          if [[ -f "$source/uname" && ! -L "$source/uname" ]]; then
-            bwrap_args+=(--ro-bind ${uname}/bin/uname "$directory/uname")
-            return 0
-          fi
-          # A symlinked or missing uname would redirect the bind elsewhere, so
-          # list the directory privately and add uname as a new file.
-          bwrap_args+=(--tmpfs "$directory")
-          for entry in "$source"/*; do
-            [[ "''${entry##*/}" != uname ]] || continue
-            bind_entry "$entry" "$directory/''${entry##*/}"
-          done
-          bwrap_args+=(--ro-bind ${uname}/bin/uname "$directory/uname" --remount-ro "$directory")
-        }
-        ${lib.concatMapStringsSep "\n" renderUname unameDirectories}
-      ''}
-
-      ca_bundle=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
-      for candidate in "''${SSL_CERT_FILE:-}" ${lib.escapeShellArgs certificatePaths}; do
-        [[ -n "$candidate" && -s "$candidate" ]] || continue
-        ca_bundle=$candidate
-        break
-      done
-      for target in ${lib.escapeShellArgs certificatePaths}; do
-        bwrap_args+=(--ro-bind "$ca_bundle" "$target")
-      done
-      ${lib.concatMapStringsSep "\n" renderMount (
-        lib.sort (a: b: depth a.target < depth b.target) mounts
-      )}
-
-      bwrap_args+=(--setenv PATH "${pathPrefix}''${PATH:+:$PATH}")
-      ${lib.concatStringsSep "\n" (
-        lib.mapAttrsToList (
-          key: value:
-          "bwrap_args+=(--setenv ${lib.escapeShellArg key} ${lib.escapeShellArg (coercePath value)})"
-        ) environment
-      )}
-      command=(${lib.optionalString (program != null) (lib.escapeShellArg (coercePath program))}
-        ${lib.escapeShellArgs argv} "$@")
-      [[ "''${#command[@]}" != 0 ]] || command=(/bin/bash)
-      exec ${pkgs.bubblewrap}/bin/bwrap "''${bwrap_args[@]}" -- "''${command[@]}"
+  envNames = builtins.attrNames environment;
+  launcherMeta = {
+    description = "RHEL-compatible runtime launcher";
+    license = lib.licenses.mit;
+    platforms = [ "x86_64-linux" ];
+    mainProgram = name;
+  };
+  # Always single-quote substituted strings so names matching standard commands
+  # (e.g. "split" or "env") never trigger shellcheck SC2209.
+  quote = s: "'${lib.replaceStrings [ "'" ] [ "'\\''" ] s}'";
+  quoteArgs = args: lib.concatMapStringsSep " " quote args;
+  entryName = if xvfb then "${name}-entry" else name;
+  entry = pkgs.replaceVarsWith {
+    name = entryName;
+    src = ./fhs-entry.sh;
+    dir = "bin";
+    isExecutable = true;
+    nativeBuildInputs = [ pkgs.shellcheck ];
+    replacements = {
+      inherit (pkgs) runtimeShell;
+      launcherName = quote name;
+      runtimeRootfs = quote (coercePath runtimeRootfs);
+      readlinkBin = quote "${pkgs.coreutils}/bin/readlink";
+      bwrapBin = quote (lib.getExe pkgs.bubblewrap);
+      defaultCaBundle = quote "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+      unameBin = quote (if kernelRelease != null then lib.getExe uname else "");
+      pathPrefix = quote pathPrefix;
+      replacedPaths = quoteArgs replacedPaths;
+      directories = quoteArgs directories;
+      wholeSoftwarePaths = quoteArgs (lib.subtractLists directories softwarePaths);
+      runtimeConfig = quoteArgs runtimeConfig;
+      certificatePaths = quoteArgs certificatePaths;
+      unameDirectories = quoteArgs unameDirectories;
+      mountOps = quoteArgs (
+        map (mount: if mount.readOnly or false then "--ro-bind" else "--dev-bind") sortedMounts
+      );
+      mountSources = quoteArgs (
+        map (mount: if mount ? source then coercePath mount.source else "") sortedMounts
+      );
+      mountSourceEnvs = quoteArgs (map (mount: mount.sourceEnv or "") sortedMounts);
+      mountTargets = quoteArgs mountTargets;
+      envKeys = quoteArgs envNames;
+      envValues = quoteArgs (map (key: coercePath environment.${key}) envNames);
+      configuredCommand = quoteArgs (lib.optionals (program != null) [ (coercePath program) ] ++ argv);
+    };
+    postCheck = ''
+      ${pkgs.stdenv.shellDryRun} "$target"
+      shellcheck "$target"
     '';
+    meta = launcherMeta // {
+      mainProgram = entryName;
+    };
   };
   isNormalizedTarget =
     target:
@@ -235,23 +159,15 @@ assert lib.assertMsg (builtins.all (
 ) mounts) "nixrhel mounts require either source or sourceEnv";
 assert lib.assertMsg (builtins.all isValidSourceEnv mounts)
   "nixrhel mount sourceEnv must be a shell variable name";
-pkgs.writeShellApplication {
-  inherit name;
-  text =
-    if xvfb then
-      ''
-        exec ${pkgs.xvfb-run}/bin/xvfb-run --auto-display \
-          --server-args=${lib.escapeShellArg xvfbArgs} \
-            ${pkgs.coreutils}/bin/env PATH="$PATH" ${lib.getExe entry} "$@"
-      ''
-    else
-      ''
-        exec ${lib.getExe entry} "$@"
-      '';
-  meta = {
-    description = "RHEL-compatible runtime launcher";
-    license = lib.licenses.mit;
-    platforms = [ "x86_64-linux" ];
-    mainProgram = name;
-  };
-}
+if xvfb then
+  pkgs.writeShellApplication {
+    inherit name;
+    meta = launcherMeta;
+    text = ''
+      exec ${pkgs.xvfb-run}/bin/xvfb-run --auto-display \
+        --server-args=${lib.escapeShellArg xvfbArgs} \
+          ${pkgs.coreutils}/bin/env PATH="$PATH" ${lib.getExe entry} "$@"
+    '';
+  }
+else
+  entry
